@@ -124,6 +124,8 @@ export function classifyToolCapability(tool, args = {}) {
     case "browser_drag":
     case "browser_dialog":
       return "interact";
+    case "browser_paste":
+      return args.imageBase64 || args.imagePath ? "upload" : "interact";
     case "browser_network":
       return "network";
     case "browser_network_detail":

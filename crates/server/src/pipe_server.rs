@@ -17,6 +17,7 @@ pub async fn serve_stream_session<S>(
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    relay.register_session(&session_id);
     let (read_half, write_half) = tokio::io::split(stream);
     let writer = Arc::new(Mutex::new(write_half));
     let mut reader = BufReader::new(read_half);

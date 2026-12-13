@@ -2,6 +2,11 @@
 
 import { ensureCanvasTextHook, evaluate, fault, read, readMain, resolve, send, sleep } from "./cdp.js";
 import {
+  READ_EDITOR_STATE_JS,
+  SCAN_UI_HINTS_JS,
+  formatEditorStateLine,
+} from "./editor.js";
+import {
   SCAN_CONTAINERS_JS,
   analyzeDiagramTopology,
   associateLabelsToShapes,
@@ -71,6 +76,42 @@ async function clickables(t) {
     send(tabId, "Runtime.releaseObjectGroup", { objectGroup: "bmcp-snap" }).catch(() => {});
   }
   return ids;
+}
+
+async function scanUiHints(t) {
+  const tabId = t.tabId;
+  const hints = new Map();
+  try {
+    const meta = await read(t, SCAN_UI_HINTS_JS).catch(() => []);
+    if (!Array.isArray(meta) || !meta.length) return hints;
+    const arrObj = await evaluate(t, "globalThis.__bmcpUiHintEls", "bmcp-hints");
+    if (!arrObj || !arrObj.objectId) return hints;
+    const props = await send(tabId, "Runtime.getProperties", {
+      objectId: arrObj.objectId,
+      ownProperties: true,
+    });
+    const byIdx = new Map();
+    await Promise.all(
+      props.result
+        .filter((p) => /^\d+$/.test(p.name) && p.value && p.value.objectId)
+        .map(async (p) => {
+          try {
+            const d = await send(tabId, "DOM.describeNode", { objectId: p.value.objectId });
+            byIdx.set(Number(p.name), d.node.backendNodeId);
+          } catch {}
+        })
+    );
+    for (const item of meta) {
+      const backend = byIdx.get(item.index);
+      if (backend && (item.hint || item.active)) {
+        hints.set(backend, { hint: item.hint || "", active: Boolean(item.active) });
+      }
+    }
+  } catch {} finally {
+    await read(t, "delete globalThis.__bmcpUiHintEls").catch(() => {});
+    send(tabId, "Runtime.releaseObjectGroup", { objectGroup: "bmcp-hints" }).catch(() => {});
+  }
+  return hints;
 }
 
 async function frames(t) {
@@ -251,11 +292,13 @@ async function scanCanvasContainers(t, opts = {}) {
 }
 
 export async function take(t, opts = {}) {
-  const [{ nodes }, subframes, pointerIds, containers] = await Promise.all([
+  const [{ nodes }, subframes, pointerIds, uiHints, containers, editorState] = await Promise.all([
     send(t.tabId, "Accessibility.getFullAXTree"),
     frames(t),
     clickables(t),
+    opts.ref ? Promise.resolve(new Map()) : scanUiHints(t),
     opts.ref ? Promise.resolve([]) : scanCanvasContainers(t, { canvasText: opts.canvasText }),
+    opts.editorState ? read(t, READ_EDITOR_STATE_JS).catch(() => null) : Promise.resolve(null),
   ]);
   const doc = nodes.find((n) => !n.parentId) || nodes[0];
   const docKey = doc ? `${doc.backendDOMNodeId || ""}:${(doc.name && doc.name.value) || ""}` : "";
@@ -322,18 +365,25 @@ export async function take(t, opts = {}) {
       let line = "";
       if (show && (!opts.interactive || keepInInteractive)) {
         const parts = [`${"  ".repeat(d)}- ${effectiveRole}`];
+        const uiHint = node.backendDOMNodeId ? uiHints.get(node.backendDOMNodeId) : null;
         if (name) parts.push(JSON.stringify(name));
+        else if (uiHint && uiHint.hint && actionable) parts.push(`[hint=${JSON.stringify(uiHint.hint)}]`);
         if (effectiveRole === "heading") {
           const lvl = prop(node, "level");
           if (lvl) parts.push(`[level=${lvl}]`);
         }
         const val = node.value && node.value.value !== undefined ? clean(node.value.value, 120) : "";
         if (val && val !== name) parts.push(`value=${JSON.stringify(val)}`);
+        let emittedActiveState = false;
         for (const st of STATES) {
           const sv = prop(node, st);
           if (sv === true || sv === "mixed") {
             parts.push(sv === "mixed" ? `[${st}=mixed]` : `[${st}]`);
+            if (st === "pressed" || st === "checked" || st === "selected") emittedActiveState = true;
           }
+        }
+        if (uiHint && uiHint.active && !emittedActiveState) {
+          parts.push("[active]");
         }
         if (actionable && node.backendDOMNodeId) {
           const ref = refFor(t, sid, node.backendDOMNodeId, docKey);
@@ -485,6 +535,13 @@ export async function take(t, opts = {}) {
     const containerLines = formatContainerLines(resolvedContainers);
     if (containerLines.length) {
       lines.push("", "Canvas / Diagram Containers:", ...containerLines);
+    }
+  }
+
+  if (editorState && !truncated) {
+    const editorLine = formatEditorStateLine(editorState);
+    if (editorLine) {
+      lines.push("", editorLine);
     }
   }
 

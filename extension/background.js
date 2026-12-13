@@ -23,6 +23,13 @@ import {
 } from "./cdp.js";
 import { find, take } from "./snapshot.js";
 import {
+  CLEANUP_PASTE_PROVIDER_JS,
+  buildExecInsertHtmlJs,
+  buildInstallPasteProviderJs,
+  buildSyntheticPasteJs,
+  resolvePastePayload,
+} from "./editor.js";
+import {
   FINISH_COPY_CAPTURE_JS,
   SCAN_CONTAINERS_JS,
   START_COPY_CAPTURE_JS,
@@ -59,6 +66,15 @@ import {
   loadPermissions,
   savePermissions,
 } from "./permissions.js";
+import {
+  findReusableMcpTab,
+  isMcpGroupTitle,
+  pickGroupForSession,
+  pruneRemovedGroup,
+  pruneRemovedTab,
+  pruneSessionMaps,
+  removeSessionFromMaps,
+} from "./sessions.js";
 
 const VERSION = chrome.runtime.getManifest().version;
 const ACT_SNAPSHOT_MAX = 30000;
@@ -147,6 +163,44 @@ async function connect() {
     }
     if (m.type === "ping") {
       if (s.readyState === 1) s.send(JSON.stringify({ type: "pong" }));
+      return;
+    }
+    if (m.type === "session_closed" && typeof m.session === "string") {
+      (async () => {
+        await loadSessions();
+        if (
+          removeSessionFromMaps({
+            session: m.session,
+            sessionsMap: sessions,
+            groupsMap: groups,
+            copiesMap: copies,
+            saidMap: said,
+          })
+        ) {
+          saveSessions();
+        }
+      })();
+      return;
+    }
+    if (m.type === "sessions_sync" && Array.isArray(m.active)) {
+      (async () => {
+        await loadSessions();
+        const activeSessions = new Set([
+          ...m.active.filter((x) => typeof x === "string"),
+          ...inFlightSessions.keys(),
+        ]);
+        if (
+          pruneSessionMaps({
+            activeSessions,
+            sessionsMap: sessions,
+            groupsMap: groups,
+            copiesMap: copies,
+            saidMap: said,
+          })
+        ) {
+          saveSessions();
+        }
+      })();
       return;
     }
     if (!m.id || !m.tool) return;
@@ -255,16 +309,19 @@ connect();
 
 const sessions = new Map(); // session -> tabId
 const groups = new Map(); // session -> tabGroupId
-let loaded = false;
+let loadPromise = null;
 
 async function loadSessions() {
-  if (loaded) return;
-  loaded = true;
-  try {
-    const { sessions: s, groups: g } = await chrome.storage.session.get(["sessions", "groups"]);
-    for (const [k, v] of Object.entries(s || {})) sessions.set(k, v);
-    for (const [k, v] of Object.entries(g || {})) groups.set(k, v);
-  } catch {}
+  if (!loadPromise) {
+    loadPromise = (async () => {
+      try {
+        const { sessions: s, groups: g } = await chrome.storage.session.get(["sessions", "groups"]);
+        for (const [k, v] of Object.entries(s || {})) sessions.set(k, v);
+        for (const [k, v] of Object.entries(g || {})) groups.set(k, v);
+      } catch {}
+    })();
+  }
+  return loadPromise;
 }
 
 function saveSessions() {
@@ -280,8 +337,21 @@ function heldByOther(session, tabId) {
 
 chrome.tabs.onRemoved.addListener((tabId) => {
   forget(tabId);
-  for (const [k, v] of sessions) if (v === tabId) sessions.delete(k);
-  saveSessions();
+  loadSessions().then(() => {
+    if (pruneRemovedTab({ tabId, sessionsMap: sessions, copiesMap: copies })) {
+      saveSessions();
+    }
+  });
+});
+
+chrome.tabGroups?.onRemoved?.addListener((removedGroup) => {
+  const groupId = typeof removedGroup === "number" ? removedGroup : removedGroup?.id;
+  if (groupId === undefined || groupId === null) return;
+  loadSessions().then(() => {
+    if (pruneRemovedGroup({ groupId, groupsMap: groups })) {
+      saveSessions();
+    }
+  });
 });
 
 function tabArg(v) {
@@ -295,7 +365,7 @@ async function ours(tab) {
   for (const v of sessions.values()) if (v === tab.id) return true;
   if (tab.groupId === undefined || tab.groupId < 0) return false;
   const g = await chrome.tabGroups.get(tab.groupId).catch(() => null);
-  return Boolean(g && /^MCP( \d+)?$/.test(g.title || ""));
+  return Boolean(g && isMcpGroupTitle(g.title));
 }
 
 const said = new Map();
@@ -326,6 +396,38 @@ async function tabFor(session, args, perms) {
       const domainCheck = evaluateDomainAccess(url, perms);
       if (!domainCheck.allowed) {
         throw fault("PERMISSION_DENIED", domainCheck.reason);
+      }
+      const inWindowGroups = await chrome.tabGroups
+        .query({ windowId: tab.windowId })
+        .catch(() => []);
+      const mcpGroupIds = new Set(
+        inWindowGroups.filter((g) => isMcpGroupTitle(g.title)).map((g) => g.id)
+      );
+      if (mcpGroupIds.size > 0) {
+        const tabsInWindow = await chrome.tabs
+          .query({ windowId: tab.windowId })
+          .catch(() => []);
+        const reused = findReusableMcpTab({
+          targetUrl: url,
+          tabsInWindow,
+          mcpGroupIds,
+          session,
+          sessionsMap: sessions,
+          preferredGroupId: groups.get(session),
+        });
+        if (reused) {
+          sessions.set(session, reused.id);
+          copies.set(key, reused.id);
+          if (!groups.has(session) && reused.groupId !== undefined && reused.groupId >= 0) {
+            groups.set(session, reused.groupId);
+          }
+          saveSessions();
+          said.set(
+            session,
+            `t${named} is the user's own tab; reusing existing isolated copy t${reused.id} in your MCP tab group.`
+          );
+          return reused.id;
+        }
       }
       const copy = await openAndNavigate(session, url, false, perms);
       copies.set(key, copy.id);
@@ -388,30 +490,22 @@ async function open(session, url, front) {
 
 async function group(session, tabId, windowId) {
   try {
-    const had = groups.get(session);
-    if (had !== undefined) {
-      const g = await chrome.tabGroups.get(had).catch(() => null);
-      if (g && g.windowId === windowId) {
-        return await chrome.tabs.group({ tabIds: [tabId], groupId: g.id });
-      }
-    }
-    const others = new Set([...groups].filter(([k]) => k !== session).map(([, v]) => v));
     const inWindow = await chrome.tabGroups.query({ windowId });
-    for (let n = 1; ; n++) {
-      const title = n === 1 ? "MCP" : `MCP ${n}`;
-      const g = inWindow.find((x) => x.title === title);
-      if (g && others.has(g.id)) continue;
-      let id;
-      if (g) {
-        id = await chrome.tabs.group({ tabIds: [tabId], groupId: g.id });
-      } else {
-        id = await chrome.tabs.group({ tabIds: [tabId], createProperties: { windowId } });
-        await chrome.tabGroups.update(id, { title, color: "blue" });
-      }
-      groups.set(session, id);
-      saveSessions();
-      return;
+    const choice = pickGroupForSession({
+      session,
+      currentGroupId: groups.get(session),
+      groupsMap: groups,
+      inWindowGroups: inWindow,
+    });
+    let id;
+    if (choice.action === "reuse") {
+      id = await chrome.tabs.group({ tabIds: [tabId], groupId: choice.groupId });
+    } else {
+      id = await chrome.tabs.group({ tabIds: [tabId], createProperties: { windowId } });
+      await chrome.tabGroups.update(id, { title: choice.title, color: "blue" });
     }
+    groups.set(session, id);
+    saveSessions();
   } catch {}
 }
 
@@ -546,9 +640,14 @@ async function enforcePermission(m) {
 }
 
 let running = 0;
+const inFlightSessions = new Map();
 
 async function run(m) {
   running++;
+  const inflightKey = typeof m.session === "string" && m.session ? m.session : null;
+  if (inflightKey) {
+    inFlightSessions.set(inflightKey, (inFlightSessions.get(inflightKey) || 0) + 1);
+  }
   try {
     const fn = TOOLS[m.tool];
     if (!fn) return fail(`BAD_ARGS: unknown tool ${m.tool}`);
@@ -563,6 +662,11 @@ async function run(m) {
   } catch (e) {
     return failure(e);
   } finally {
+    if (inflightKey) {
+      const left = (inFlightSessions.get(inflightKey) || 0) - 1;
+      if (left <= 0) inFlightSessions.delete(inflightKey);
+      else inFlightSessions.set(inflightKey, left);
+    }
     running--;
     if (!running) releaseAll();
   }
@@ -978,6 +1082,7 @@ const TOOLS = {
       interactive: Boolean(args.interactive),
       bounds: Boolean(args.bounds),
       canvasText: Boolean(args.canvasText),
+      editorState: Boolean(args.editorState),
       ref: args.ref,
       maxChars: Math.min(Number(args.maxChars) || 60000, 200000),
     });
@@ -1131,6 +1236,107 @@ const TOOLS = {
           submit: Boolean(args.submit),
           targetDesc: el.ref,
         });
+      },
+      el
+    );
+  },
+
+  async browser_paste(session, args, perms) {
+    let payload;
+    try {
+      payload = resolvePastePayload({
+        text: args.text,
+        html: args.html,
+        format: args.format || "auto",
+        imageBase64: args.imageBase64,
+        imageMime: args.imageMime,
+        imageName: args.imageName,
+      });
+    } catch (e) {
+      throw fault("BAD_ARGS", String(e.message || e).replace(/^BAD_ARGS:\s*/, ""));
+    }
+    const t = await ready(session, args, perms);
+    if (t.dialog) return dialogOpen(t);
+
+    let el = null;
+    let targetPoint = null;
+    if (args.ref) {
+      el = await find(t, args.ref);
+    } else if (args.x !== undefined || args.y !== undefined) {
+      targetPoint = await resolvePoint(t, { ref: null, x: args.x, y: args.y }, "paste");
+    }
+
+    let channel = "";
+    const isMac = /Mac/.test(navigator.userAgent);
+    const sizeParts = [];
+    if (payload.plain) sizeParts.push(`${payload.plain.length} chars`);
+    if (payload.html) sizeParts.push(`${payload.html.length}B html`);
+    if (payload.image) sizeParts.push(`${payload.image.mime} (${payload.image.name})`);
+
+    return act(
+      t,
+      `Pasted ${payload.format} (${sizeParts.join(", ")}).`,
+      async () => {
+        if (el) {
+          const p = await point(t, el);
+          await mouse(t, p.x, p.y);
+          await sleep(80);
+        } else if (targetPoint) {
+          await mouse(t, targetPoint.pt.x, targetPoint.pt.y);
+          await sleep(80);
+        }
+
+        if (args.clear === true) {
+          await keyPress(t, isMac ? "Meta+a" : "Control+a");
+          await sleep(80);
+          await keyPress(t, "Delete");
+          await sleep(60);
+          await keyPress(t, "Backspace");
+          await sleep(60);
+        }
+
+        const synth = await readMain(t, buildSyntheticPasteJs(payload)).catch(() => null);
+        if (synth && synth.handled) {
+          channel = "synthetic-paste";
+          await sleep(payload.image ? 220 : 120);
+          return `Pasted ${payload.format} (${sizeParts.join(", ")}) via ${channel}.`;
+        }
+
+        await readMain(t, buildInstallPasteProviderJs(payload)).catch(() => {});
+        let providerRes = null;
+        try {
+          await keyPress(t, isMac ? "Meta+v" : "Control+v");
+          await sleep(payload.image ? 240 : 150);
+        } finally {
+          providerRes = await readMain(t, CLEANUP_PASTE_PROVIDER_JS).catch(() => null);
+        }
+
+        if (providerRes && providerRes.consumed) {
+          channel = providerRes.channel || "trusted-paste";
+          return `Pasted ${payload.format} (${sizeParts.join(", ")}) via ${channel}.`;
+        }
+
+        if (payload.html && synth && synth.isContentEditable) {
+          const execRes = await readMain(
+            t,
+            buildExecInsertHtmlJs(payload.html, payload.plain)
+          ).catch(() => null);
+          if (execRes && execRes.ok) {
+            channel = execRes.channel || "execCommand-insertHTML";
+            return `Pasted ${payload.format} (${sizeParts.join(", ")}) via ${channel}.`;
+          }
+        }
+
+        if (payload.plain) {
+          await send(t.tabId, "Input.insertText", { text: payload.plain });
+          channel = "cdp-insertText";
+          return `Pasted ${payload.format} (${sizeParts.join(", ")}) via ${channel}.`;
+        }
+
+        throw fault(
+          "UNACTIONABLE",
+          "Active element did not accept pasted image (focus the document body first or use upload)."
+        );
       },
       el
     );

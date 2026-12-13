@@ -780,6 +780,7 @@ fn is_recordable_action(tool: &str) -> bool {
         tool,
         "browser_click"
             | "browser_type"
+            | "browser_paste"
             | "browser_press"
             | "browser_drag"
             | "browser_navigate"

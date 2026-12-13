@@ -7,8 +7,9 @@ pub const BROWSER_INSTRUCTIONS: &str = "\
 The browser tool drives the user's real Chromium browser (Chrome or Edge with the Browser MCP extension connected): its real tabs and signed-in sessions.
 How to work:
 - Start with tab_new (with url) or snapshot. Each MCP session runs in its own background tab group (\"MCP\", \"MCP 2\", ...) so the user's browsing stays undisturbed. Naming a user tab opens a copy in your own group unless the user's permission policy forbids accessing user tabs.
-- snapshot returns an accessibility tree with element refs (e12). Pass refs to click, type, hover, select, scroll, drag, upload, or evaluate. Actions settle and return an updated snapshot automatically.
-- snapshot automatically detects <canvas>, [role=\"application\"], and SVG diagram containers (e.g. draw.io / Mermaid), listing shapes with refs/bounds plus non-visual edge topology (A -> B) and layout audit (overlaps, clipped, dangling, isolated). Pass bounds: true to also attach bounding boxes to regular interactive refs.
+- snapshot returns an accessibility tree with element refs (e12). Pass refs to click, type, paste, hover, select, scroll, drag, upload, or evaluate. Actions settle and return an updated snapshot automatically.
+- For long text, Markdown/HTML documents, tables, or direct image pasting in rich editors (WPS Word, Google Docs, Notion, Feishu, etc.), prefer paste (format=\"auto\" converts Markdown headings/bold/lists/tables cleanly; imagePath requires upload approval) instead of character-by-character type.
+- snapshot automatically detects <canvas>, [role=\"application\"], and SVG diagram containers (e.g. draw.io / Mermaid), listing shapes with refs/bounds plus non-visual edge topology (A -> B) and layout audit (overlaps, clipped, dangling, isolated). Unnamed toolbar icon buttons include [hint=\"...\"] tooltips; pass bounds: true for bounding boxes or editorState: true for active editor focus/selection/formatting state.
 - Use canvas_text (without screenshot/OCR or evaluate) to inspect HTML5 <canvas> / spreadsheets (e.g. WPS KDocs Excel, Google Sheets) OR SVG diagrams (mode=\"diagram\": shape ports T/B/L/R, directed edges, and full layout audit). Also pass canvasText: true to snapshot to trigger canvas repaint and embed text directly.
 - Cross-origin iframes are included in snapshots and can be acted on with refs just like the main frame.
 - evaluate is disabled (deny) by default for security and must be explicitly enabled by the user in extension settings if needed.
@@ -33,6 +34,7 @@ pub const ACTION_ORDER: &[&str] = &[
     "snapshot",
     "click",
     "type",
+    "paste",
     "press",
     "hover",
     "select",
@@ -58,6 +60,7 @@ const DIRECT_BROWSER_TOOLS: &[&str] = &[
     "browser_snapshot",
     "browser_click",
     "browser_type",
+    "browser_paste",
     "browser_press",
     "browser_hover",
     "browser_select",
@@ -97,6 +100,7 @@ static ACTION_MAP: LazyLock<HashMap<&'static str, ActionMapping>> = LazyLock::ne
     m.insert("snapshot", ActionMapping { tool: "browser_snapshot", preset: &[] });
     m.insert("click", ActionMapping { tool: "browser_click", preset: &[] });
     m.insert("type", ActionMapping { tool: "browser_type", preset: &[] });
+    m.insert("paste", ActionMapping { tool: "browser_paste", preset: &[] });
     m.insert("press", ActionMapping { tool: "browser_press", preset: &[] });
     m.insert("hover", ActionMapping { tool: "browser_hover", preset: &[] });
     m.insert("select", ActionMapping { tool: "browser_select", preset: &[] });
@@ -212,6 +216,7 @@ fn rewrite_tool_names(input: &str) -> String {
         "hover",
         "press",
         "click",
+        "paste",
         "type",
         "drag",
         "wait",
@@ -237,17 +242,21 @@ pub fn browser_one_tool() -> Value {
     props.insert("tab".into(), s("Tab ID like t123 (from tabs). Omit to use this session's active tab or open a new one."));
     props.insert("ref".into(), s("Element ref from latest snapshot (e.g. e12)."));
     props.insert("url".into(), s("navigate / tab_new: URL to open; wait: substring to wait for in URL."));
-    props.insert("text".into(), s("type: text to enter; wait: text to wait for on page."));
+    props.insert("text".into(), s("type / paste: text or Markdown to enter; wait: text to wait for on page."));
+    props.insert("html".into(), s("paste: rich HTML fragment to paste (sanitized automatically; optional when text/markdown or imagePath is provided)."));
+    props.insert("format".into(), json!({ "type": "string", "enum": ["auto", "plain", "markdown", "html", "image"], "description": "paste: input format (default auto; converts Markdown headings/bold/lists/GFM tables to rich HTML)." }));
+    props.insert("imagePath".into(), s("paste: local raster image path (.png, .jpg, .jpeg, .webp, .gif; <=10MB) to paste directly as a clipboard image into rich editors (requires upload permission)."));
     props.insert("front".into(), b("tab_new / tab_select / screenshot / record(op=start): bring tab to front (default false, keeps user's tab undisturbed)."));
     props.insert("browser".into(), s("use_browser: browser id (b1) or name (Edge, Chrome)."));
     props.insert("interactive".into(), b("snapshot: include only actionable elements and headings."));
     props.insert("bounds".into(), b("snapshot: also attach viewport bounding boxes @(x,y,wxh) center=(cx,cy) to regular interactive refs."));
     props.insert("canvasText".into(), b("snapshot: trigger canvas repaint if needed and include non-visual canvas text lines inside Canvas / Diagram Containers."));
+    props.insert("editorState".into(), b("snapshot: include read-only active editor focus, selection, and formatting state."));
     props.insert("maxChars".into(), n("snapshot / text / canvas_text: max characters to return."));
     props.insert("double".into(), b("click: double-click."));
     props.insert("button".into(), json!({ "type": "string", "enum": ["left", "right", "middle"] }));
     props.insert("modifiers".into(), json!({ "type": "array", "items": { "type": "string", "enum": ["Alt", "Control", "Meta", "Shift"] } }));
-    props.insert("clear".into(), b("type: replace existing text (default true). network: clear buffered requests before returning."));
+    props.insert("clear".into(), b("type / paste: replace existing text (default true for type, false for paste). network: clear buffered requests before returning."));
     props.insert("submit".into(), b("type: press Enter after typing."));
     props.insert("slowly".into(), b("type: type one key at a time for autocomplete fields."));
     props.insert("key".into(), s("press: key name or chord (e.g. Enter, Control+a)."));
@@ -256,8 +265,8 @@ pub fn browser_one_tool() -> Value {
     props.insert("amount".into(), n("scroll: pixels to scroll."));
     props.insert("from".into(), s("drag: source element ref (or omit and pass fromX/fromY)."));
     props.insert("to".into(), s("drag: target element ref (or omit and pass toX/toY or dx/dy)."));
-    props.insert("x".into(), n("click / hover: viewport X coordinate when ref is omitted."));
-    props.insert("y".into(), n("click / hover: viewport Y coordinate when ref is omitted."));
+    props.insert("x".into(), n("click / hover / paste: viewport X coordinate when ref is omitted."));
+    props.insert("y".into(), n("click / hover / paste: viewport Y coordinate when ref is omitted."));
     props.insert("fromX".into(), n("drag: start viewport X coordinate when from ref is omitted."));
     props.insert("fromY".into(), n("drag: start viewport Y coordinate when from ref is omitted."));
     props.insert("toX".into(), n("drag: end viewport X coordinate when to ref is omitted."));
@@ -315,8 +324,8 @@ pub fn browser_one_tool() -> Value {
         "description": "Control the user's real Chromium browser in isolated background tab groups, inspect HTTP/WebSocket traffic, read canvas/spreadsheet text non-visually, record GIF tutorials, and intercept/mock requests. Actions:\n\
             tabs | tab_new [url, front] | tab_select [tab] | tab_close [tab] | browsers | use_browser [browser]\n\
             navigate [url] | back | forward | reload\n\
-            snapshot [interactive, bounds, canvasText, ref, maxChars] | screenshot [ref, fullPage, png] | text [maxChars] | canvas_text [mode, ref, repaint, selectAll, maxChars] | console [level, limit] | wait [text, textGone, url, seconds, timeout]\n\
-            click [ref|x,y, double, button, modifiers] | type [ref?, text, clear, submit, slowly] | press [key, ref] | hover [ref|x,y] | select [ref, values] | scroll [direction, amount, ref] | drag [from|fromX,fromY, to|toX,toY|dx,dy] | upload [ref, paths] | dialog [accept, promptText] | evaluate [script, ref]\n\
+            snapshot [interactive, bounds, canvasText, editorState, ref, maxChars] | screenshot [ref, fullPage, png] | text [maxChars] | canvas_text [mode, ref, repaint, selectAll, maxChars] | console [level, limit] | wait [text, textGone, url, seconds, timeout]\n\
+            click [ref|x,y, double, button, modifiers] | type [ref?, text, clear, submit, slowly] | paste [ref?|x,y, text?, html?, format, imagePath?, clear] | press [key, ref] | hover [ref|x,y] | select [ref, values] | scroll [direction, amount, ref] | drag [from|fromX,fromY, to|toX,toY|dx,dy] | upload [ref, paths] | dialog [accept, promptText] | evaluate [script, ref]\n\
             network [filter, method, status, type, limit, clear, watch] | network_detail [requestId, maxBodyChars, includeSensitive, limit, filter]\n\
             intercept [op, ruleId, urlPattern, method, resourceType, stage, mode, responseStatus, headers, body, redirectUrl, errorReason, delayMs]\n\
             record [op, mode, outputPath, fps, maxWidth, maxDuration, maxFrames, frameDelayMs, speed, loopCount, showClicks, showProgress, x, y, delayMs]\n\
@@ -338,13 +347,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tool_lists_all_30_actions() {
+    fn tool_lists_all_31_actions() {
         let tool = browser_one_tool();
         let actions = tool["inputSchema"]["properties"]["action"]["enum"]
             .as_array()
             .unwrap();
-        assert_eq!(actions.len(), 30);
-        for required in ["network", "network_detail", "intercept", "tabs", "snapshot", "canvas_text", "record"] {
+        assert_eq!(actions.len(), 31);
+        for required in ["network", "network_detail", "intercept", "tabs", "snapshot", "canvas_text", "paste", "record"] {
             assert!(actions.iter().any(|v| v == required), "missing {required}");
         }
         let props = tool["inputSchema"]["properties"].as_object().unwrap();
@@ -359,6 +368,10 @@ mod tests {
             "dy",
             "bounds",
             "canvasText",
+            "editorState",
+            "html",
+            "format",
+            "imagePath",
             "outputPath",
             "fps",
             "showClicks",
@@ -433,19 +446,32 @@ mod tests {
         assert_eq!(rec.args["front"], true);
         assert_eq!(rec.args["fps"], 4);
         assert_eq!(rec.args["outputPath"], "demo.gif");
+
+        let paste_call = unfold_browser_call(json!({
+            "action": "paste",
+            "text": "# Title\n\n| A | B |\n|---|---|\n| 1 | 2 |",
+            "format": "auto",
+            "imagePath": "chart.png",
+            "clear": true
+        }))
+        .unwrap();
+        assert_eq!(paste_call.tool, "browser_paste");
+        assert_eq!(paste_call.args["format"], "auto");
+        assert_eq!(paste_call.args["imagePath"], "chart.png");
+        assert_eq!(paste_call.args["clear"], true);
     }
 
     #[test]
     fn rewrites_tool_names_for_one_tool_mode() {
         let mut res = json!({
             "content": [
-                { "type": "text", "text": "Use browser_network_detail, browser_canvas_text, browser_record, or browser_tabs with action browsers." }
+                { "type": "text", "text": "Use browser_network_detail, browser_canvas_text, browser_paste, browser_record, or browser_tabs with action browsers." }
             ]
         });
         rewrite_result_for_one_tool(&mut res);
         assert_eq!(
             res["content"][0]["text"],
-            "Use the network_detail action, the canvas_text action, the record action, or the browsers action."
+            "Use the network_detail action, the canvas_text action, the paste action, the record action, or the browsers action."
         );
     }
 }

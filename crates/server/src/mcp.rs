@@ -1,6 +1,8 @@
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use base64::Engine;
 use browser_mcp_protocol::{negotiate_protocol_version, JsonRpcRequest, JsonRpcResponse};
 use serde_json::{json, Value};
 
@@ -12,6 +14,72 @@ use crate::tools::{
 };
 
 pub const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(120);
+const MAX_PASTE_IMAGE_BYTES: usize = 10 * 1024 * 1024;
+
+pub fn prepare_paste_image_arg(args: &mut Value) -> Result<(), String> {
+    let Some(obj) = args.as_object_mut() else {
+        return Ok(());
+    };
+    let Some(raw_path) = obj.get("imagePath").and_then(Value::as_str).map(str::trim) else {
+        return Ok(());
+    };
+    if raw_path.is_empty() {
+        obj.remove("imagePath");
+        return Ok(());
+    }
+    let path_owned = raw_path.to_string();
+    let path = Path::new(&path_owned);
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    let mime = match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        _ => {
+            return Err(format!(
+                "BAD_ARGS: unsupported imagePath extension '.{ext}' (allowed: .png, .jpg, .jpeg, .webp, .gif)"
+            ));
+        }
+    };
+    let meta = std::fs::metadata(path).map_err(|err| {
+        format!("BAD_ARGS: cannot read imagePath '{}': {err}", path.display())
+    })?;
+    if !meta.is_file() {
+        return Err(format!("BAD_ARGS: imagePath '{}' is not a file", path.display()));
+    }
+    if meta.len() > MAX_PASTE_IMAGE_BYTES as u64 {
+        return Err(format!(
+            "BAD_ARGS: imagePath '{}' exceeds max size of {} bytes",
+            path.display(),
+            MAX_PASTE_IMAGE_BYTES
+        ));
+    }
+    let bytes = std::fs::read(path).map_err(|err| {
+        format!("BAD_ARGS: failed reading imagePath '{}': {err}", path.display())
+    })?;
+    if bytes.len() > MAX_PASTE_IMAGE_BYTES {
+        return Err(format!(
+            "BAD_ARGS: imagePath '{}' exceeds max size of {} bytes",
+            path.display(),
+            MAX_PASTE_IMAGE_BYTES
+        ));
+    }
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("image")
+        .to_string();
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+    obj.remove("imagePath");
+    obj.insert("imageBase64".to_string(), Value::String(b64));
+    obj.insert("imageMime".to_string(), Value::String(mime.to_string()));
+    obj.insert("imageName".to_string(), Value::String(name));
+    Ok(())
+}
 
 fn tool_result(text: impl Into<String>, is_error: bool) -> Value {
     json!({
@@ -113,7 +181,7 @@ async fn execute_browser_tool(
     relay: &Arc<BrowserRelay>,
     session_id: &str,
     tool: &str,
-    args: Value,
+    mut args: Value,
     wants_screenshot: bool,
 ) -> Value {
     let tab_arg = args.get("tab").cloned();
@@ -151,6 +219,12 @@ async fn execute_browser_tool(
             attach_thumbnail_screenshot(relay, session_id, tab_arg, &mut result).await;
         }
         return result;
+    }
+
+    if tool == "browser_paste" {
+        if let Err(err) = prepare_paste_image_arg(&mut args) {
+            return tool_result(err, true);
+        }
     }
 
     let mut result = match relay.call(session_id, tool, args.clone(), DEFAULT_CALL_TIMEOUT).await {
@@ -349,5 +423,33 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("not connected"));
+    }
+
+    #[test]
+    fn prepares_paste_image_from_disk_and_rejects_bad_inputs() {
+        let tmp_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp");
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let png_path = tmp_dir.join("test_paste_img.png");
+        let tiny_png: &[u8] = &[0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n'];
+        std::fs::write(&png_path, tiny_png).unwrap();
+
+        let mut args = json!({ "imagePath": png_path.to_string_lossy() });
+        prepare_paste_image_arg(&mut args).unwrap();
+        assert!(args.get("imagePath").is_none());
+        assert_eq!(args["imageMime"], "image/png");
+        assert_eq!(args["imageName"], "test_paste_img.png");
+        assert_eq!(
+            args["imageBase64"],
+            base64::engine::general_purpose::STANDARD.encode(tiny_png)
+        );
+        let _ = std::fs::remove_file(&png_path);
+
+        let mut bad_ext = json!({ "imagePath": "C:\\fake\\doc.svg" });
+        let err = prepare_paste_image_arg(&mut bad_ext).unwrap_err();
+        assert!(err.contains("BAD_ARGS"));
+
+        let mut missing = json!({ "imagePath": tmp_dir.join("does_not_exist.png").to_string_lossy() });
+        let err2 = prepare_paste_image_arg(&mut missing).unwrap_err();
+        assert!(err2.contains("BAD_ARGS"));
     }
 }

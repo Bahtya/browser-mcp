@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -56,6 +56,7 @@ struct RelayState {
     next_call_id: u64,
     conns: Vec<Arc<BrowserConn>>,
     chosen: HashMap<String, String>,
+    active_sessions: HashSet<String>,
     pending: HashMap<String, PendingCall>,
 }
 
@@ -126,10 +127,44 @@ impl BrowserRelay {
         }
     }
 
+    pub fn register_session(&self, session_id: &str) {
+        let mut st = self.state.lock().unwrap();
+        st.active_sessions.insert(session_id.to_string());
+    }
+
+    pub fn active_sessions(&self) -> Vec<String> {
+        let st = self.state.lock().unwrap();
+        let mut sessions: Vec<String> = st.active_sessions.iter().cloned().collect();
+        sessions.sort();
+        sessions
+    }
+
+    pub fn sync_sessions_to(&self, conn: &BrowserConn) {
+        let active = self.active_sessions();
+        let msg = json!({
+            "type": "sessions_sync",
+            "active": active,
+        })
+        .to_string();
+        let _ = conn.send_text(msg);
+    }
+
     pub fn cleanup_session(&self, session_id: &str) {
         self.recorder.cancel(session_id);
-        let mut st = self.state.lock().unwrap();
-        st.chosen.remove(session_id);
+        let conns = {
+            let mut st = self.state.lock().unwrap();
+            st.active_sessions.remove(session_id);
+            st.chosen.remove(session_id);
+            st.conns.clone()
+        };
+        let msg = json!({
+            "type": "session_closed",
+            "session": session_id,
+        })
+        .to_string();
+        for conn in conns {
+            let _ = conn.send_text(msg.clone());
+        }
     }
 
     pub fn conn_count(&self) -> usize {
@@ -362,5 +397,34 @@ mod tests {
             .unwrap_err();
         assert!(err.contains("disconnected"), "unexpected error: {err}");
         assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn register_and_cleanup_session_notifies_extensions() {
+        let relay = BrowserRelay::new();
+        let (tx1, mut rx1) = mpsc::unbounded_channel();
+        let (tx2, mut rx2) = mpsc::unbounded_channel();
+        let conn1 = relay.add_conn("0.1.0".into(), "Chrome/131".into(), tx1);
+        let _conn2 = relay.add_conn("0.1.0".into(), "Edg/131".into(), tx2);
+
+        relay.register_session("pipe-2");
+        relay.register_session("pipe-1");
+        assert_eq!(relay.active_sessions(), vec!["pipe-1", "pipe-2"]);
+
+        relay.sync_sessions_to(&conn1);
+        let sync_raw = rx1.try_recv().expect("sync message should be sent");
+        let sync_val: Value = serde_json::from_str(&sync_raw).unwrap();
+        assert_eq!(sync_val["type"], "sessions_sync");
+        assert_eq!(sync_val["active"], json!(["pipe-1", "pipe-2"]));
+
+        relay.cleanup_session("pipe-1");
+        assert_eq!(relay.active_sessions(), vec!["pipe-2"]);
+
+        for rx in [&mut rx1, &mut rx2] {
+            let closed_raw = rx.try_recv().expect("session_closed should be broadcast");
+            let closed_val: Value = serde_json::from_str(&closed_raw).unwrap();
+            assert_eq!(closed_val["type"], "session_closed");
+            assert_eq!(closed_val["session"], "pipe-1");
+        }
     }
 }

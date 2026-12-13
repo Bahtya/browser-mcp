@@ -13,7 +13,7 @@
 [![MCP](https://img.shields.io/badge/MCP-2025--03--26-10b981)](crates/server/src/mcp.rs)
 [![License](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 
-[English](#-what-real-problems-browser-mcp-solves) · [中文](#-核心能力与解决的实际问题) · [Quick Start](#-quick-start--快速上手) · [30 Actions](#-30-action-tool-reference) · [Security](#-security--permission-guardrails)
+[English](#-what-real-problems-browser-mcp-solves) · [中文](#-核心能力与解决的实际问题) · [Quick Start](#-quick-start--快速上手) · [31 Actions](#-31-action-tool-reference) · [Security](#-security--permission-guardrails)
 
 </div>
 
@@ -206,7 +206,7 @@ Verify IPC & exposed tool metadata from CLI:
 
 ---
 
-## 🧰 30-Action Tool Reference
+## 🧰 31-Action Tool Reference
 
 All capabilities are exposed through a unified, schema-validated `browser` MCP tool (`action` parameter):
 
@@ -214,7 +214,7 @@ All capabilities are exposed through a unified, schema-validated `browser` MCP t
 | :--- | :--- | :--- |
 | **Tabs & Multi-Browser** | `tabs`, `tab_new`, `tab_select`, `tab_close`, `browsers`, `use_browser` | Automatic `"MCP"` tab-group isolation; foreground activation (`front: true`); switch between connected Chrome/Edge instances |
 | **Navigation & Wait** | `navigate`, `back`, `forward`, `reload`, `wait`, `dialog` | Scheme/domain policy enforcement, navigation settle wait, `alert`/`confirm`/`prompt` handling |
-| **Semantic Interaction** | `snapshot`, `click`, `type`, `press`, `hover`, `select`, `scroll`, `drag`, `upload`, `screenshot` | Accessibility tree refs (`e12`), cross-origin iframes, human-paced mouse/keyboard/IME input, optional `bounds: true` & `screenshot: true` |
+| **Semantic Interaction & Rich Paste** | `snapshot`, `click`, `type`, `paste`, `press`, `hover`, `select`, `scroll`, `drag`, `upload`, `screenshot` | Accessibility tree refs (`e12`), unnamed toolbar `[hint="..."]` & `[active]` states, optional `bounds: true` & `editorState: true`; instant `paste` for Markdown/HTML/GFM tables & direct raster images (`imagePath`) in Word/Docs without touching OS clipboard |
 | **Zero-Vision Canvas & SVG** | `text`, `canvas_text`, `evaluate` | Canvas2D text + pixel coordinates, spreadsheet `A1` grid & safe TSV copy capture, SVG diagram `T/B/L/R` ports, directed edges & layout audit (`overlaps`, `clipped`, `dangling`, `unlabeled`, `isolated`); `evaluate` denied by default |
 | **HTTP/WS & Fetch Mock** | `console`, `network`, `network_detail`, `intercept` | Filterable HTTP/HTTPS & WebSocket capture (`type: "api"` / `"ws"`), automatic `Cookie`/`Authorization`/`Set-Cookie` redaction, live CDP `Fetch` mocking / header-body mutation / delay / abort |
 | **Native GIF Recorder** | `record` | `start`, `stop`, `status`, `frame`, `cancel`; `auto`/`interval`/`actions` modes, click highlight rings, bottom progress bar, static-frame deduplication |
@@ -232,7 +232,7 @@ Permissions are **authoritative inside the extension (`chrome.storage.local`)** 
 | `network` (`network`, `network_detail`, `console`) | `allow` | Automatically redacts `Cookie`, `Authorization`, `Proxy-Authorization`, `Set-Cookie`, `X-API-Key` |
 | `networkSensitive` (`includeSensitive: true`) | **`deny`** | Unredacted credential headers blocked until explicitly enabled by the user |
 | `evaluate` | **`deny`** | Arbitrary page JavaScript execution disabled by default (`PERMISSION_DENIED`) |
-| `intercept`, `upload` | **`ask`** | Triggers a human-in-the-loop **Approval Popup** (`approval.html`) with Allow Once / Allow Session / Deny |
+| `intercept`, `upload` | **`ask`** | Triggers a human-in-the-loop **Approval Popup** (`approval.html`) with Allow Once / Allow Session / Deny (also guards `paste` with `imagePath`) |
 | **Global Kill Switch** | Instant Toggle | Toolbar popup **Pause** button immediately blocks all MCP calls and clears active Fetch intercepts |
 
 - **Default Protected Domains** (blacklist mode): `*.alipay.com`, `*.paypal.com`, `*.stripe.com`, `*.1password.com`, `*.bitwarden.com` (also supports switching to strict `whitelist` mode).

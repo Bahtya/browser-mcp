@@ -57,6 +57,31 @@ import {
   indexToColLetters,
   parseTsvToGrid,
 } from "../canvas.js";
+import {
+  CLEANUP_PASTE_PROVIDER_JS,
+  READ_EDITOR_STATE_JS,
+  SCAN_UI_HINTS_JS,
+  buildExecInsertHtmlJs,
+  buildInstallPasteProviderJs,
+  buildSyntheticPasteJs,
+  detectPasteFormat,
+  extractUiHintFromAttrs,
+  formatEditorStateLine,
+  markdownToHtml,
+  resolvePastePayload,
+  sanitizeHtmlForPaste,
+  stripMarkdownToPlain,
+} from "../editor.js";
+import {
+  findReusableMcpTab,
+  isMcpGroupTitle,
+  normalizeUrlForReuse,
+  pickGroupForSession,
+  pruneRemovedGroup,
+  pruneRemovedTab,
+  pruneSessionMaps,
+  removeSessionFromMaps,
+} from "../sessions.js";
 
 test("permissions: master pause blocks everything", () => {
   const perms = cloneDefaultPermissions();
@@ -1164,4 +1189,328 @@ test("canvas: preserves short 9px connector between tight vertical shapes and de
 
   const audit = auditDiagramLayout(shapes, topo.edges);
   assert.equal(audit.isolatedShapes.length, 0);
+});
+
+test("editor: markdownToHtml renders headings, lists, code, safe images, and WPS-friendly GFM tables", () => {
+  const md = [
+    "# XX缴费系统 PRD",
+    "",
+    "## 核心指标",
+    "",
+    "| 指标 | 目标值 | 备注 |",
+    "| :--- | :---: | ---: |",
+    "| 成功率 | **99.95%** | `T+1` |",
+    "",
+    "- 支持微信支付",
+    "- 支持支付宝",
+    "",
+    "![架构](https://example.com/arch.png)",
+    "![bad](data:image/svg+xml;base64,PHN2Zz4=)",
+    "[恶意](javascript:alert(1))",
+  ].join("\n");
+
+  const html = markdownToHtml(md);
+  assert.match(html, /<!--StartFragment-->/);
+  assert.match(html, /<h1>XX缴费系统 PRD<\/h1>/);
+  assert.match(html, /<h2>核心指标<\/h2>/);
+  assert.match(html, /<table border="1" cellspacing="0" cellpadding="6"/);
+  assert.match(html, /<th style="background:#f3f4f6;font-weight:bold;border:1px solid #cbd5e1;padding:6px 10px;text-align:center;">目标值<\/th>/);
+  assert.match(html, /<strong>99\.95%<\/strong>/);
+  assert.match(html, /<ul><li>支持微信支付<\/li><li>支持支付宝<\/li><\/ul>/);
+  assert.match(html, /<img src="https:\/\/example\.com\/arch\.png" alt="架构"/);
+  assert.ok(!html.includes("data:image/svg+xml"));
+  assert.ok(!html.includes("javascript:"));
+
+  const plain = stripMarkdownToPlain(md);
+  assert.ok(plain.includes("XX缴费系统 PRD"));
+  assert.ok(plain.includes("成功率\t99.95%\tT+1"));
+});
+
+test("editor: sanitizeHtmlForPaste strips dangerous tags/handlers while keeping rich tables and raster data images", () => {
+  const dirty =
+    '<h1>Title</h1><script>evil()</script><svg onload="x()"></svg>' +
+    '<table onclick="bad()"><tr><td>Cell</td></tr></table>' +
+    '<img src="data:image/png;base64,AAAA" onerror="alert(1)">' +
+    '<img src="data:image/svg+xml;base64,PHN2Zz4=">' +
+    '<a href="javascript:steal()">link</a>';
+  const clean = sanitizeHtmlForPaste(dirty);
+  assert.ok(clean.includes("<h1>Title</h1>"));
+  assert.ok(clean.includes("<table><tr><td>Cell</td></tr></table>"));
+  assert.ok(clean.includes('<img src="data:image/png;base64,AAAA">'));
+  assert.ok(!clean.includes("<script"));
+  assert.ok(!clean.includes("<svg"));
+  assert.ok(!clean.includes("onclick"));
+  assert.ok(!clean.includes("onerror"));
+  assert.ok(!clean.includes("javascript:"));
+  assert.ok(!clean.includes("image/svg+xml"));
+});
+
+test("editor: detectPasteFormat and resolvePastePayload support auto, markdown, html, plain, and binary image paste", () => {
+  assert.equal(detectPasteFormat({ text: "hello world" }), "plain");
+  assert.equal(detectPasteFormat({ text: "# Heading\n\nBody" }), "markdown");
+  assert.equal(detectPasteFormat({ text: "| A | B |\n|---|---|\n| 1 | 2 |" }), "markdown");
+  assert.equal(detectPasteFormat({ html: "<p>Hi</p>" }), "html");
+  assert.equal(detectPasteFormat({ imageBase64: "iVBORw0KGgo=" }), "image");
+
+  const imgRes = resolvePastePayload({
+    imageBase64: "iVBORw0KGgo=",
+    imageMime: "image/png",
+    imageName: "diagram.png",
+  });
+  assert.equal(imgRes.format, "image");
+  assert.equal(imgRes.image.name, "diagram.png");
+  assert.match(imgRes.html, /<img src="data:image\/png;base64,iVBORw0KGgo="/);
+
+  assert.throws(() => resolvePastePayload({}), /BAD_ARGS/);
+  assert.throws(
+    () => resolvePastePayload({ imageBase64: "AAA=", imageMime: "image/svg+xml" }),
+    /BAD_ARGS/
+  );
+});
+
+test("editor: extractUiHintFromAttrs, formatEditorStateLine, and injected editor scripts are valid", () => {
+  const hint1 = extractUiHintFromAttrs({
+    dataTooltip: "左对齐(Ctrl+L)",
+    className: "wps-btn active",
+  });
+  assert.equal(hint1.hint, "左对齐(Ctrl+L)");
+  assert.equal(hint1.active, true);
+
+  const hint2 = extractUiHintFromAttrs({ className: "toolbar-btn kdocs-icon-align-center" });
+  assert.equal(hint2.hint, "align center");
+  assert.equal(hint2.active, false);
+
+  assert.equal(
+    formatEditorStateLine({
+      tag: "div",
+      contentEditable: true,
+      selectionText: "XX缴费系统",
+      selectionLen: 6,
+      formats: ["bold", "justify"],
+    }),
+    'Editor State: focus=div | editable=true | selection="XX缴费系统" (6 chars) | activeFormats=[bold,justify]'
+  );
+  assert.equal(formatEditorStateLine(null), "");
+
+  const samplePayload = {
+    plain: "hello",
+    html: "<p>hello</p>",
+    image: { base64: "AAAA", mime: "image/png", name: "a.png" },
+  };
+  for (const src of [
+    buildSyntheticPasteJs(samplePayload),
+    buildInstallPasteProviderJs(samplePayload),
+    CLEANUP_PASTE_PROVIDER_JS,
+    buildExecInsertHtmlJs("<p>hi</p>", "hi"),
+    SCAN_UI_HINTS_JS,
+    READ_EDITOR_STATE_JS,
+  ]) {
+    assert.doesNotThrow(() => new Function(src));
+  }
+});
+
+test("permissions: browser_paste enforces interact for text/markdown and upload approval for binary images", () => {
+  const perms = cloneDefaultPermissions();
+  assert.equal(
+    evaluatePermissionPolicy(perms, {
+      tool: "browser_paste",
+      args: { text: "# PRD", format: "markdown" },
+      url: "https://www.kdocs.cn/l/doc",
+    }).decision,
+    "allow"
+  );
+  assert.equal(
+    evaluatePermissionPolicy(perms, {
+      tool: "browser_paste",
+      args: { imageBase64: "AAAA", imageMime: "image/png" },
+      url: "https://www.kdocs.cn/l/doc",
+    }).decision,
+    "ask"
+  );
+  assert.equal(
+    evaluatePermissionPolicy(perms, {
+      tool: "browser_paste",
+      args: { imagePath: "C:\\pic.png" },
+      url: "https://www.kdocs.cn/l/doc",
+    }).decision,
+    "ask"
+  );
+});
+
+test("sessions: pickGroupForSession reuses MCP after prior session closes, splits only on concurrent sessions", () => {
+  assert.equal(isMcpGroupTitle("MCP"), true);
+  assert.equal(isMcpGroupTitle("MCP 2"), true);
+  assert.equal(isMcpGroupTitle("Work"), false);
+
+  const groupsMap = new Map();
+  const inWindow = [];
+
+  // First session creates "MCP"
+  const c1 = pickGroupForSession({
+    session: "pipe-1",
+    currentGroupId: undefined,
+    groupsMap,
+    inWindowGroups: inWindow,
+  });
+  assert.deepEqual(c1, { action: "create", title: "MCP" });
+  groupsMap.set("pipe-1", 101);
+  inWindow.push({ id: 101, title: "MCP" });
+
+  // Concurrent second session must create "MCP 2"
+  const c2 = pickGroupForSession({
+    session: "pipe-2",
+    currentGroupId: undefined,
+    groupsMap,
+    inWindowGroups: inWindow,
+  });
+  assert.deepEqual(c2, { action: "create", title: "MCP 2" });
+  groupsMap.set("pipe-2", 102);
+  inWindow.push({ id: 102, title: "MCP 2" });
+
+  // Once pipe-1 disconnects, pipe-3 reuses existing "MCP" (id 101)
+  groupsMap.delete("pipe-1");
+  const c3 = pickGroupForSession({
+    session: "pipe-3",
+    currentGroupId: undefined,
+    groupsMap,
+    inWindowGroups: inWindow,
+  });
+  assert.deepEqual(c3, { action: "reuse", groupId: 101, title: "MCP" });
+});
+
+test("sessions: removeSessionFromMaps and pruneSessionMaps evict dead sessions across all maps", () => {
+  const sessionsMap = new Map([
+    ["pipe-1", 10],
+    ["pipe-2", 20],
+    ["pipe-3", 30],
+  ]);
+  const groupsMap = new Map([
+    ["pipe-1", 101],
+    ["pipe-2", 102],
+    ["pipe-3", 103],
+  ]);
+  const copiesMap = new Map([
+    ["pipe-1|999", 10],
+    ["pipe-2|999", 20],
+    ["pipe-3|888", 30],
+  ]);
+  const saidMap = new Map([
+    ["pipe-1", "note 1"],
+    ["pipe-2", "note 2"],
+  ]);
+
+  assert.equal(
+    removeSessionFromMaps({
+      session: "pipe-1",
+      sessionsMap,
+      groupsMap,
+      copiesMap,
+      saidMap,
+    }),
+    true
+  );
+  assert.equal(sessionsMap.has("pipe-1"), false);
+  assert.equal(groupsMap.has("pipe-1"), false);
+  assert.equal(copiesMap.has("pipe-1|999"), false);
+  assert.equal(saidMap.has("pipe-1"), false);
+
+  assert.equal(
+    removeSessionFromMaps({
+      session: "pipe-1",
+      sessionsMap,
+      groupsMap,
+      copiesMap,
+      saidMap,
+    }),
+    false
+  );
+
+  // Sync keeping only pipe-3 removes pipe-2
+  assert.equal(
+    pruneSessionMaps({
+      activeSessions: new Set(["pipe-3"]),
+      sessionsMap,
+      groupsMap,
+      copiesMap,
+      saidMap,
+    }),
+    true
+  );
+  assert.deepEqual([...sessionsMap.keys()], ["pipe-3"]);
+  assert.deepEqual([...groupsMap.keys()], ["pipe-3"]);
+  assert.deepEqual([...copiesMap.keys()], ["pipe-3|888"]);
+  assert.equal(saidMap.size, 0);
+});
+
+test("sessions: pruneRemovedGroup and pruneRemovedTab clean orphaned entries", () => {
+  const groupsMap = new Map([
+    ["pipe-1", 50],
+    ["pipe-2", 51],
+  ]);
+  assert.equal(pruneRemovedGroup({ groupId: 50, groupsMap }), true);
+  assert.equal(groupsMap.has("pipe-1"), false);
+  assert.equal(groupsMap.has("pipe-2"), true);
+  assert.equal(pruneRemovedGroup({ groupId: 50, groupsMap }), false);
+
+  const sessionsMap = new Map([
+    ["pipe-1", 700],
+    ["pipe-2", 701],
+  ]);
+  const copiesMap = new Map([
+    ["pipe-1|1", 700],
+    ["pipe-2|1", 701],
+  ]);
+  assert.equal(pruneRemovedTab({ tabId: 700, sessionsMap, copiesMap }), true);
+  assert.equal(sessionsMap.has("pipe-1"), false);
+  assert.equal(copiesMap.has("pipe-1|1"), false);
+  assert.equal(sessionsMap.get("pipe-2"), 701);
+});
+
+test("sessions: findReusableMcpTab deduplicates same-URL MCP copy tabs while respecting concurrency and internal URLs", () => {
+  assert.equal(normalizeUrlForReuse("about:blank"), "");
+  assert.equal(normalizeUrlForReuse("chrome://extensions"), "");
+  assert.equal(normalizeUrlForReuse("https://www.kdocs.cn/l/abc"), "https://www.kdocs.cn/l/abc");
+
+  const tabsInWindow = [
+    { id: 11, groupId: -1, url: "https://www.kdocs.cn/l/abc" }, // user's own ungrouped tab
+    { id: 12, groupId: 201, url: "https://www.kdocs.cn/l/abc" }, // in MCP group 201
+    { id: 13, groupId: 202, url: "https://www.kdocs.cn/l/abc" }, // in MCP 2 group 202
+    { id: 14, groupId: 201, url: "about:blank" },
+  ];
+  const mcpGroupIds = new Set([201, 202]);
+
+  // No other session holds t12 -> reuse t12
+  const reused = findReusableMcpTab({
+    targetUrl: "https://www.kdocs.cn/l/abc",
+    tabsInWindow,
+    mcpGroupIds,
+    session: "pipe-2",
+    sessionsMap: new Map(),
+    preferredGroupId: 201,
+  });
+  assert.equal(reused?.id, 12);
+
+  // If pipe-1 is actively holding t12, pipe-2 skips t12 and reuses free t13
+  const reusedOther = findReusableMcpTab({
+    targetUrl: "https://www.kdocs.cn/l/abc",
+    tabsInWindow,
+    mcpGroupIds,
+    session: "pipe-2",
+    sessionsMap: new Map([["pipe-1", 12]]),
+    preferredGroupId: 201,
+  });
+  assert.equal(reusedOther?.id, 13);
+
+  // about:blank is never deduplicated
+  assert.equal(
+    findReusableMcpTab({
+      targetUrl: "about:blank",
+      tabsInWindow,
+      mcpGroupIds,
+      session: "pipe-2",
+      sessionsMap: new Map(),
+      preferredGroupId: 201,
+    }),
+    null
+  );
 });

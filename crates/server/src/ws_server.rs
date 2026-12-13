@@ -163,6 +163,7 @@ async fn handle_extension_socket(socket: WebSocket, relay: Arc<BrowserRelay>) {
                     .to_string();
                 if conn_id.is_none() {
                     let conn = relay.add_conn(version.clone(), agent, tx.clone());
+                    relay.sync_sessions_to(&conn);
                     eprintln!(
                         "[browser-mcp] browser {} ({}) connected, ext v{}",
                         conn.id, conn.name, version

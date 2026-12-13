@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Browser MCP",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Connects your browser to AI agents via Browser MCP with tab isolation, zero-vision Canvas/SVG inspection, HTTP/WS capture, Fetch interception, native GIF recording, and granular permissions.",
   "minimum_chrome_version": "116",
   "permissions": ["debugger", "tabs", "tabGroups", "storage", "alarms"],
