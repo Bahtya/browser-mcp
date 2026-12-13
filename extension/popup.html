@@ -1,0 +1,41 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>Browser MCP</title>
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <div id="approvalBanner" class="banner hidden">
+    <span id="approvalText"></span>
+    <button id="openApproval" class="primary" style="flex:none;padding:4px 8px;"></button>
+  </div>
+
+  <div class="card">
+    <div class="status-row">
+      <div class="status-left">
+        <span id="dot" class="dot"></span>
+        <span id="state"></span>
+      </div>
+      <button id="pauseBtn" style="flex:none;padding:4px 10px;"></button>
+    </div>
+    <p id="hint" class="hint"></p>
+    <div class="row">
+      <button id="detachBtn"></button>
+      <button id="optionsBtn" class="primary"></button>
+    </div>
+  </div>
+
+  <div class="card">
+    <label for="gw" id="gwLabel"></label>
+    <input id="gw" type="text" placeholder="ws://127.0.0.1:19225" />
+    <label for="token" id="tokenLabel"></label>
+    <input id="token" type="password" placeholder="" />
+    <div class="row">
+      <button id="saveBtn" class="primary"></button>
+    </div>
+  </div>
+
+  <script type="module" src="popup.js"></script>
+</body>
+</html>

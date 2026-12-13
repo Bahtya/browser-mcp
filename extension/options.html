@@ -1,0 +1,90 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>Browser MCP - Permissions & Audit</title>
+  <link rel="stylesheet" href="options.css" />
+</head>
+<body>
+  <div class="container">
+    <h1 id="pageTitle"></h1>
+    <p id="pageSubtitle" class="subtitle"></p>
+
+    <div class="card">
+      <div class="row">
+        <div>
+          <strong id="pauseTitle"></strong>
+          <div id="pauseDesc" class="cap-desc"></div>
+        </div>
+        <input type="checkbox" id="pausedToggle" style="width:20px;height:20px;" />
+      </div>
+      <div class="row">
+        <div>
+          <strong id="userTabTitle"></strong>
+          <div id="userTabDesc" class="cap-desc"></div>
+        </div>
+        <select id="userTabPolicy">
+          <option value="copy" id="optCopy"></option>
+          <option value="deny" id="optDeny"></option>
+        </select>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2 id="capHeading"></h2>
+      <div id="capList"></div>
+    </div>
+
+    <div class="card">
+      <h2 id="domainHeading"></h2>
+      <div class="row" style="border-bottom:none;padding-top:0;">
+        <label for="domainMode" id="domainModeLabel"></label>
+        <select id="domainMode">
+          <option value="blacklist" id="modeBlacklist"></option>
+          <option value="whitelist" id="modeWhitelist"></option>
+        </select>
+      </div>
+      <div class="grid2">
+        <div>
+          <label for="blacklistBox" id="blacklistLabel"></label>
+          <textarea id="blacklistBox"></textarea>
+        </div>
+        <div>
+          <label for="whitelistBox" id="whitelistLabel"></label>
+          <textarea id="whitelistBox"></textarea>
+        </div>
+      </div>
+      <div class="actions">
+        <button id="saveBtn" class="primary"></button>
+        <button id="revokeBtn"></button>
+        <button id="resetBtn"></button>
+        <span id="savedToast" class="saved-toast"></span>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="row" style="border-bottom:none;padding-top:0;">
+        <h2 id="auditHeading" style="margin:0;"></h2>
+        <div style="display:flex;gap:8px;align-items:center;">
+          <input type="text" id="auditFilter" />
+          <button id="refreshAuditBtn"></button>
+          <button id="clearAuditBtn" class="danger"></button>
+        </div>
+      </div>
+      <table>
+        <thead>
+          <tr>
+            <th id="thTime"></th>
+            <th id="thTool"></th>
+            <th id="thHost"></th>
+            <th id="thOutcome"></th>
+            <th id="thReason"></th>
+          </tr>
+        </thead>
+        <tbody id="auditBody"></tbody>
+      </table>
+    </div>
+  </div>
+  <script type="module" src="options.js"></script>
+</body>
+</html>

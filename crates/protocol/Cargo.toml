@@ -1,0 +1,10 @@
+[package]
+name = "browser-mcp-protocol"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Shared constants, Windows Named Pipe validation, and JSON-RPC helpers for browser-mcp"
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }

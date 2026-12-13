@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>Browser MCP - Approval Required</title>
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body style="width:auto;padding:18px;">
+  <div class="card" style="margin-bottom:0;">
+    <h2 id="title" style="margin:0 0 8px;font-size:16px;"></h2>
+    <p id="desc" class="hint" style="margin:0 0 12px;"></p>
+    <div style="font-size:12.5px;line-height:1.55;">
+      <div><strong id="lblAction"></strong> <span id="valAction"></span></div>
+      <div><strong id="lblHost"></strong> <span id="valHost"></span></div>
+      <div><strong id="lblSession"></strong> <span id="valSession"></span></div>
+      <div style="margin-top:8px;"><strong id="lblArgs"></strong></div>
+      <pre id="valArgs" style="background:var(--bg);border:1px solid var(--border);border-radius:6px;padding:8px;max-height:140px;overflow:auto;white-space:pre-wrap;word-break:break-all;margin:4px 0 0;"></pre>
+    </div>
+    <p id="countdown" class="hint" style="margin-top:10px;"></p>
+    <div class="row" style="margin-top:12px;">
+      <button id="denyBtn" class="danger"></button>
+      <button id="onceBtn"></button>
+      <button id="sessionBtn" class="primary"></button>
+    </div>
+  </div>
+  <script type="module" src="approval.js"></script>
+</body>
+</html>

@@ -1,0 +1,26 @@
+[package]
+name = "browser-mcp-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Browser MCP server: Windows Named Pipe MCP endpoint + WebSocket relay to Chromium MV3 extension"
+
+[[bin]]
+name = "browser-mcp-server"
+path = "src/main.rs"
+
+[dependencies]
+axum = { workspace = true }
+base64 = { workspace = true }
+browser-mcp-protocol = { path = "../protocol" }
+futures-util = { workspace = true }
+image = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+
+[dev-dependencies]
+browser-mcp-client = { path = "../client" }
+tokio-tungstenite = { workspace = true }
+uuid = { workspace = true }
