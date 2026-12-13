@@ -1,0 +1,166 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build and publish (defaults to v<workspace version>)"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build & Publish Release (Windows x86_64)
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Setup Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Resolve and verify release version
+        id: meta
+        run: |
+          $cargoText = Get-Content -Raw Cargo.toml
+          if ($cargoText -notmatch '(?m)^version\s*=\s*"([^"]+)"') {
+            throw "Could not parse workspace version from Cargo.toml"
+          }
+          $cargoVer = $Matches[1]
+
+          $manifest = Get-Content -Raw extension/manifest.json | ConvertFrom-Json
+          $extVer = [string]$manifest.version
+
+          if ("${{ github.event_name }}" -eq "workflow_dispatch") {
+            $inputTag = "${{ inputs.tag }}".Trim()
+            $tag = if ($inputTag) { $inputTag } else { "v$cargoVer" }
+          } else {
+            $tag = "${{ github.ref_name }}"
+          }
+
+          if ($tag -notmatch '^v(.+)$') {
+            throw "Release tag '$tag' must start with 'v' (e.g. v0.1.0)"
+          }
+          $tagVer = $Matches[1]
+          $baseVer = ($tagVer -split '-')[0]
+
+          if ($cargoVer -ne $baseVer) {
+            throw "Cargo.toml version ($cargoVer) does not match tag base version ($baseVer)"
+          }
+          if ($extVer -ne $baseVer) {
+            throw "extension/manifest.json version ($extVer) does not match tag base version ($baseVer)"
+          }
+
+          $isPrerelease = if ($tagVer -match '-') { "true" } else { "false" }
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "prerelease=$isPrerelease" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "Validated release tag $tag (Cargo=$cargoVer, Extension=$extVer, prerelease=$isPrerelease)"
+
+      - name: Verify extension JS syntax and unit tests
+        run: |
+          Get-ChildItem -Recurse extension\*.js | ForEach-Object {
+            node --check $_.FullName
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          node --test extension/tests/extension_logic.test.mjs
+
+      - name: Run Rust workspace tests
+        run: cargo test --workspace --locked
+
+      - name: Build release binaries
+        run: |
+          cargo build --release --workspace --locked
+          .\target\release\browser-mcp-server.exe --version
+          .\target\release\browser-mcp-client.exe --version
+
+      - name: Package release bundles and SHA256 checksums
+        run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
+          Remove-Item -Recurse -Force -ErrorAction SilentlyContinue stage, dist
+          New-Item -ItemType Directory -Force -Path stage\bundle\extension, dist | Out-Null
+
+          Copy-Item target\release\browser-mcp-server.exe stage\bundle\
+          Copy-Item target\release\browser-mcp-client.exe stage\bundle\
+          Copy-Item README.md, LICENSE stage\bundle\
+
+          Get-ChildItem -Path extension | Where-Object { $_.Name -ne "tests" } | ForEach-Object {
+            Copy-Item -Recurse -Force $_.FullName -Destination stage\bundle\extension\
+          }
+
+          $winZip = "dist\browser-mcp-$tag-windows-x86_64.zip"
+          $extZip = "dist\browser-mcp-extension-$tag.zip"
+          Compress-Archive -Path stage\bundle\* -DestinationPath $winZip -CompressionLevel Optimal
+          Compress-Archive -Path stage\bundle\extension\* -DestinationPath $extZip -CompressionLevel Optimal
+
+          $sums = @()
+          foreach ($f in @((Get-Item $winZip), (Get-Item $extZip))) {
+            $hash = (Get-FileHash -Path $f.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            $sums += "$hash  $($f.Name)"
+          }
+          $sums | Set-Content -Path dist\SHA256SUMS.txt -Encoding ascii
+          Get-Content dist\SHA256SUMS.txt
+
+      - name: Prepare release notes
+        run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $lines = @(
+            "## Browser MCP $tag",
+            "",
+            "Real-browser MCP extension & Rust server with zero-vision Canvas/SVG intelligence, live CDP network capture & Fetch mocking, authoritative permission guardrails, and native animated GIF recording.",
+            "",
+            "### Release Assets",
+            "- ``browser-mcp-$tag-windows-x86_64.zip`` — Prebuilt ``browser-mcp-server.exe``, ``browser-mcp-client.exe``, unpacked MV3 ``extension/``, ``README.md``, and ``LICENSE``",
+            "- ``browser-mcp-extension-$tag.zip`` — Standalone unpacked Chromium MV3 extension bundle",
+            "- ``SHA256SUMS.txt`` — SHA-256 verification checksums",
+            "",
+            "### Quick Setup (Windows)",
+            "1. Extract ``browser-mcp-$tag-windows-x86_64.zip``.",
+            "2. Open ``chrome://extensions`` or ``edge://extensions``, enable **Developer mode**, click **Load unpacked**, and select ``extension/``.",
+            "3. Start ``browser-mcp-server.exe`` and point your MCP client (Claude Code, Cursor, Codex, Antigravity) at ``browser-mcp-client.exe``.",
+            ""
+          )
+          $lines -join "`n" | Set-Content -Path dist\RELEASE_NOTES.md -Encoding utf8
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $pre = "${{ steps.meta.outputs.prerelease }}" -eq "true"
+          $assets = @(
+            "dist\browser-mcp-$tag-windows-x86_64.zip",
+            "dist\browser-mcp-extension-$tag.zip",
+            "dist\SHA256SUMS.txt"
+          )
+
+          gh release view $tag 2>$null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag @assets --clobber
+          } else {
+            $notesText = Get-Content -Raw dist\RELEASE_NOTES.md
+            $ghArgs = @("release", "create", $tag) + $assets + @(
+              "--title", "Browser MCP $tag",
+              "--notes", $notesText,
+              "--generate-notes"
+            )
+            if ($pre) { $ghArgs += "--prerelease" }
+            & gh @ghArgs
+          }

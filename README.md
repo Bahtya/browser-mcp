@@ -6,6 +6,8 @@
 
 **用任意 AI Agent 操控你的真实 Chrome / Edge 浏览器 —— 内置非视觉 Canvas/SVG 理解引擎、实时 CDP 抓包与 Fetch Mock 注入、原生 Rust GIF 录制与强权限安全护栏。**
 
+[![CI](https://github.com/Bahtya/browser-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/Bahtya/browser-mcp/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/Bahtya/browser-mcp?color=6366f1)](https://github.com/Bahtya/browser-mcp/releases/latest)
 [![Rust](https://img.shields.io/badge/Rust-Workspace-orange?logo=rust)](Cargo.toml)
 [![Extension](https://img.shields.io/badge/Chromium-MV3%20Extension-4285F4?logo=googlechrome)](extension/manifest.json)
 [![MCP](https://img.shields.io/badge/MCP-2025--03--26-10b981)](crates/server/src/mcp.rs)
@@ -152,9 +154,10 @@ flowchart LR
 
 ## 🚀 Quick Start / 快速上手
 
-### 1. Build the Rust Server & Client
+### 1. Download Prebuilt Release or Build from Source
 
-> **Prerequisites**: Rust toolchain (Windows `x86_64-pc-windows-gnu` with `gcc` on `PATH`, or `x86_64-pc-windows-msvc`).
+- **Option A — Prebuilt Bundle (Recommended / 推荐)**: Download `browser-mcp-vX.Y.Z-windows-x86_64.zip` from [GitHub Releases](https://github.com/Bahtya/browser-mcp/releases/latest) and extract it (`browser-mcp-server.exe`, `browser-mcp-client.exe`, and `extension/`).
+- **Option B — Build from Source** *(Prerequisites: Rust toolchain on Windows `x86_64-pc-windows-gnu` with `gcc` on `PATH`, or `x86_64-pc-windows-msvc`)*:
 
 ```powershell
 cargo build --release
