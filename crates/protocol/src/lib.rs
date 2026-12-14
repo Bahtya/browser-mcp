@@ -3,13 +3,17 @@ use serde_json::{json, Value};
 
 pub const DEFAULT_PIPE_NAME: &str = r"\\.\pipe\browser-mcp";
 pub const WINDOWS_PIPE_PREFIX: &str = r"\\.\pipe\";
+pub const DEFAULT_WS_PORT: u16 = 19225;
+pub const DEFAULT_WS_PORT_SCAN_COUNT: u16 = 20;
 pub const DEFAULT_WS_LISTEN: &str = "127.0.0.1:19225";
 pub const WS_EXTENSION_PATH: &str = "/ws/extension";
 pub const HTTP_STATUS_PATH: &str = "/status";
 
 pub const ENV_PIPE_NAME: &str = "BROWSER_MCP_PIPE";
 pub const ENV_WS_LISTEN: &str = "BROWSER_MCP_LISTEN";
+pub const ENV_WS_PORT: &str = "BROWSER_MCP_PORT";
 pub const ENV_WS_TOKEN: &str = "BROWSER_MCP_TOKEN";
+pub const ENV_NODE_NAME: &str = "BROWSER_MCP_NODE_NAME";
 
 pub const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2025-03-26", "2024-11-05"];
 pub const DEFAULT_PROTOCOL_VERSION: &str = "2025-03-26";
@@ -53,6 +57,74 @@ pub fn normalize_windows_pipe_name(raw: &str) -> Result<String, String> {
     }
 
     Ok(format!("{WINDOWS_PIPE_PREFIX}{suffix}"))
+}
+
+pub fn validate_node_name(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Node name cannot be empty".to_string());
+    }
+    if trimmed.chars().count() > 64 {
+        return Err("Node name must be 64 characters or fewer".to_string());
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err("Node name cannot contain control characters".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct NodeBrowserInfo {
+    pub browser_id: String,
+    pub name: String,
+    pub version: String,
+    pub agent: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ext_node_name: Option<String>,
+    pub connected_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum NodeToHubMessage {
+    NodeHello {
+        node_name: String,
+        ws_addr: String,
+        version: String,
+        browsers: Vec<NodeBrowserInfo>,
+    },
+    BrowsersUpdate {
+        browsers: Vec<NodeBrowserInfo>,
+    },
+    ToolResult {
+        id: String,
+        result: Value,
+    },
+    Pong,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum HubToNodeMessage {
+    Welcome {
+        hub_version: String,
+        node_id: String,
+    },
+    ToolCall {
+        id: String,
+        session: String,
+        browser_id: String,
+        tool: String,
+        args: Value,
+    },
+    SessionClosed {
+        session: String,
+    },
+    SessionsSync {
+        active: Vec<String>,
+    },
+    Ping,
 }
 
 pub fn negotiate_protocol_version(client_version: Option<&str>) -> String {
@@ -175,5 +247,55 @@ mod tests {
         let v: Value = serde_json::from_str(&err).unwrap();
         assert_eq!(v["error"]["code"], -32601);
         assert_eq!(v["error"]["message"], "method not found");
+    }
+
+    #[test]
+    fn validates_node_names_and_roundtrips_hub_node_messages() {
+        assert_eq!(validate_node_name(" office-edge ").unwrap(), "office-edge");
+        assert!(validate_node_name("").is_err());
+        assert!(validate_node_name("   ").is_err());
+        assert!(validate_node_name("bad\nname").is_err());
+        assert!(validate_node_name(&"a".repeat(65)).is_err());
+
+        let hello = NodeToHubMessage::NodeHello {
+            node_name: "work".to_string(),
+            ws_addr: "127.0.0.1:19225".to_string(),
+            version: "0.2.0".to_string(),
+            browsers: vec![NodeBrowserInfo {
+                browser_id: "b1".to_string(),
+                name: "Edge 131".to_string(),
+                version: "0.2.0".to_string(),
+                agent: "Mozilla/5.0 Edg/131".to_string(),
+                ext_node_name: Some("ext-work".to_string()),
+                connected_at_ms: 1234,
+            }],
+        };
+        let hello_raw = serde_json::to_string(&hello).unwrap();
+        let hello_parsed: NodeToHubMessage = serde_json::from_str(&hello_raw).unwrap();
+        match hello_parsed {
+            NodeToHubMessage::NodeHello { node_name, browsers, .. } => {
+                assert_eq!(node_name, "work");
+                assert_eq!(browsers.len(), 1);
+                assert_eq!(browsers[0].ext_node_name.as_deref(), Some("ext-work"));
+            }
+            other => panic!("unexpected variant: {other:?}"),
+        }
+
+        let call = HubToNodeMessage::ToolCall {
+            id: "1".to_string(),
+            session: "mcp-stdio".to_string(),
+            browser_id: "b1".to_string(),
+            tool: "browser_snapshot".to_string(),
+            args: json!({ "interactive": true }),
+        };
+        let call_raw = serde_json::to_string(&call).unwrap();
+        let call_parsed: HubToNodeMessage = serde_json::from_str(&call_raw).unwrap();
+        match call_parsed {
+            HubToNodeMessage::ToolCall { browser_id, tool, .. } => {
+                assert_eq!(browser_id, "b1");
+                assert_eq!(tool, "browser_snapshot");
+            }
+            other => panic!("unexpected variant: {other:?}"),
+        }
     }
 }

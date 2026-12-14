@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 pub const BROWSER_INSTRUCTIONS: &str = "\
 The browser tool drives the user's real Chromium browser (Chrome or Edge with the Browser MCP extension connected): its real tabs and signed-in sessions.
 How to work:
-- Start with tab_new (with url) or snapshot. Each MCP session runs in its own background tab group (\"MCP\", \"MCP 2\", ...) so the user's browsing stays undisturbed. Naming a user tab opens a copy in your own group unless the user's permission policy forbids accessing user tabs.
+- Start with nodes or browsers (if running multiple environment nodes) and tab_new (with url) or snapshot. Pass node: \"<name>\" on any action or call use_node / use_browser to target a specific node/extension. Each MCP session runs in its own background tab group (\"MCP\", \"MCP 2\", ...) so the user's browsing stays undisturbed. Naming a user tab opens a copy in your own group unless the user's permission policy forbids accessing user tabs.
 - snapshot returns an accessibility tree with element refs (e12). Pass refs to click, type, paste, hover, select, scroll, drag, upload, or evaluate. Actions settle and return an updated snapshot automatically.
 - For long text, Markdown/HTML documents, tables, or direct image pasting in rich editors (WPS Word, Google Docs, Notion, Feishu, etc.), prefer paste (format=\"auto\" converts Markdown headings/bold/lists/tables cleanly; imagePath requires upload approval) instead of character-by-character type.
 - snapshot automatically detects <canvas>, [role=\"application\"], and SVG diagram containers (e.g. draw.io / Mermaid), listing shapes with refs/bounds plus non-visual edge topology (A -> B) and layout audit (overlaps, clipped, dangling, isolated). Unnamed toolbar icon buttons include [hint=\"...\"] tooltips; pass bounds: true for bounding boxes or editorState: true for active editor focus/selection/formatting state.
@@ -27,6 +27,8 @@ pub const ACTION_ORDER: &[&str] = &[
     "tab_close",
     "browsers",
     "use_browser",
+    "nodes",
+    "use_node",
     "navigate",
     "back",
     "forward",
@@ -93,6 +95,8 @@ static ACTION_MAP: LazyLock<HashMap<&'static str, ActionMapping>> = LazyLock::ne
     m.insert("tab_close", ActionMapping { tool: "browser_tabs", preset: &[("action", "close")] });
     m.insert("browsers", ActionMapping { tool: "browser_tabs", preset: &[("action", "browsers")] });
     m.insert("use_browser", ActionMapping { tool: "browser_tabs", preset: &[("action", "use")] });
+    m.insert("nodes", ActionMapping { tool: "browser_tabs", preset: &[("action", "nodes")] });
+    m.insert("use_node", ActionMapping { tool: "browser_tabs", preset: &[("action", "use_node")] });
     m.insert("navigate", ActionMapping { tool: "browser_navigate", preset: &[] });
     m.insert("back", ActionMapping { tool: "browser_navigate", preset: &[("go", "back")] });
     m.insert("forward", ActionMapping { tool: "browser_navigate", preset: &[("go", "forward")] });
@@ -194,6 +198,8 @@ fn rewrite_tool_names(input: &str) -> String {
     let mut s = input
         .replace("browser_tabs with action new", "the tab_new action")
         .replace("browser_tabs with action browsers", "the browsers action")
+        .replace("browser_tabs with action nodes", "the nodes action")
+        .replace("browser_tabs with action use_node", "the use_node action")
         .replace("browser_tabs with action use and browser", "the use_browser action with browser")
         .replace("browser_tabs with action use", "the use_browser action")
         .replace("browser_tabs select", "the tab_select action")
@@ -247,7 +253,8 @@ pub fn browser_one_tool() -> Value {
     props.insert("format".into(), json!({ "type": "string", "enum": ["auto", "plain", "markdown", "html", "image"], "description": "paste: input format (default auto; converts Markdown headings/bold/lists/GFM tables to rich HTML)." }));
     props.insert("imagePath".into(), s("paste: local raster image path (.png, .jpg, .jpeg, .webp, .gif; <=10MB) to paste directly as a clipboard image into rich editors (requires upload permission)."));
     props.insert("front".into(), b("tab_new / tab_select / screenshot / record(op=start): bring tab to front (default false, keeps user's tab undisturbed)."));
-    props.insert("browser".into(), s("use_browser: browser id (b1) or name (Edge, Chrome)."));
+    props.insert("browser".into(), s("use_browser: node name (e.g. office), extension node name, node id (n1), target id (n1:b1), or browser name (Edge, Chrome)."));
+    props.insert("node".into(), s("use_node: target node/extension to activate; or pass on any action as a one-shot target override (node name, extension node name, node id n1, or target id n1:b1)."));
     props.insert("interactive".into(), b("snapshot: include only actionable elements and headings."));
     props.insert("bounds".into(), b("snapshot: also attach viewport bounding boxes @(x,y,wxh) center=(cx,cy) to regular interactive refs."));
     props.insert("canvasText".into(), b("snapshot: trigger canvas repaint if needed and include non-visual canvas text lines inside Canvas / Diagram Containers."));
@@ -322,14 +329,14 @@ pub fn browser_one_tool() -> Value {
         "name": "browser",
         "title": "Browser",
         "description": "Control the user's real Chromium browser in isolated background tab groups, inspect HTTP/WebSocket traffic, read canvas/spreadsheet text non-visually, record GIF tutorials, and intercept/mock requests. Actions:\n\
-            tabs | tab_new [url, front] | tab_select [tab] | tab_close [tab] | browsers | use_browser [browser]\n\
+            tabs | tab_new [url, front] | tab_select [tab] | tab_close [tab] | browsers | use_browser [browser] | nodes | use_node [node]\n\
             navigate [url] | back | forward | reload\n\
             snapshot [interactive, bounds, canvasText, editorState, ref, maxChars] | screenshot [ref, fullPage, png] | text [maxChars] | canvas_text [mode, ref, repaint, selectAll, maxChars] | console [level, limit] | wait [text, textGone, url, seconds, timeout]\n\
             click [ref|x,y, double, button, modifiers] | type [ref?, text, clear, submit, slowly] | paste [ref?|x,y, text?, html?, format, imagePath?, clear] | press [key, ref] | hover [ref|x,y] | select [ref, values] | scroll [direction, amount, ref] | drag [from|fromX,fromY, to|toX,toY|dx,dy] | upload [ref, paths] | dialog [accept, promptText] | evaluate [script, ref]\n\
             network [filter, method, status, type, limit, clear, watch] | network_detail [requestId, maxBodyChars, includeSensitive, limit, filter]\n\
             intercept [op, ruleId, urlPattern, method, resourceType, stage, mode, responseStatus, headers, body, redirectUrl, errorReason, delayMs]\n\
             record [op, mode, outputPath, fps, maxWidth, maxDuration, maxFrames, frameDelayMs, speed, loopCount, showClicks, showProgress, x, y, delayMs]\n\
-            Every action accepts optional tab and screenshot: true.",
+            Every action accepts optional tab, node, and screenshot: true.",
         "inputSchema": {
             "type": "object",
             "properties": Value::Object(props),
@@ -347,13 +354,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tool_lists_all_31_actions() {
+    fn tool_lists_all_33_actions() {
         let tool = browser_one_tool();
         let actions = tool["inputSchema"]["properties"]["action"]["enum"]
             .as_array()
             .unwrap();
-        assert_eq!(actions.len(), 31);
-        for required in ["network", "network_detail", "intercept", "tabs", "snapshot", "canvas_text", "paste", "record"] {
+        assert_eq!(actions.len(), 33);
+        for required in ["network", "network_detail", "intercept", "tabs", "nodes", "use_node", "snapshot", "canvas_text", "paste", "record"] {
             assert!(actions.iter().any(|v| v == required), "missing {required}");
         }
         let props = tool["inputSchema"]["properties"].as_object().unwrap();
@@ -369,6 +376,7 @@ mod tests {
             "bounds",
             "canvasText",
             "editorState",
+            "node",
             "html",
             "format",
             "imagePath",
@@ -459,6 +467,19 @@ mod tests {
         assert_eq!(paste_call.args["format"], "auto");
         assert_eq!(paste_call.args["imagePath"], "chart.png");
         assert_eq!(paste_call.args["clear"], true);
+
+        let nodes_call = unfold_browser_call(json!({ "action": "nodes" })).unwrap();
+        assert_eq!(nodes_call.tool, "browser_tabs");
+        assert_eq!(nodes_call.args["action"], "nodes");
+
+        let use_node_call = unfold_browser_call(json!({
+            "action": "use_node",
+            "node": "office"
+        }))
+        .unwrap();
+        assert_eq!(use_node_call.tool, "browser_tabs");
+        assert_eq!(use_node_call.args["action"], "use_node");
+        assert_eq!(use_node_call.args["node"], "office");
     }
 
     #[test]

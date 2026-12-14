@@ -185,19 +185,38 @@ async fn execute_browser_tool(
     wants_screenshot: bool,
 ) -> Value {
     let tab_arg = args.get("tab").cloned();
+    let node_override = args
+        .as_object_mut()
+        .and_then(|obj| obj.remove("node"))
+        .and_then(|v| v.as_str().map(str::trim).map(str::to_string))
+        .filter(|s| !s.is_empty());
 
     if tool == "browser_tabs" {
         let action = args.get("action").and_then(Value::as_str).unwrap_or("list");
         if action == "browsers" {
             return tool_result(relay.list_browsers(session_id), false);
         }
-        if action == "use" {
-            let which = args.get("browser").and_then(Value::as_str).unwrap_or("");
-            return match relay.choose_browser(session_id, which) {
+        if action == "nodes" {
+            return tool_result(relay.list_nodes(session_id), false);
+        }
+        if action == "use" || action == "use_node" {
+            let browser_arg = args
+                .get("browser")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let which = if action == "use_node" {
+                node_override.clone().or(browser_arg)
+            } else {
+                browser_arg.or_else(|| node_override.clone())
+            }
+            .unwrap_or_default();
+            return match relay.choose_browser(session_id, &which) {
                 Ok(info) => tool_result(
                     format!(
-                        "Calls now go to {} ({}). Use tabs to list its tabs.",
-                        info.id, info.name
+                        "Calls now go to {} [node={}] ({}). Use tabs to list its tabs.",
+                        info.target_id, info.node_name, info.browser_name
                     ),
                     false,
                 ),
@@ -216,7 +235,7 @@ async fn execute_browser_tool(
             .and_then(Value::as_bool)
             .unwrap_or(false);
         if wants_screenshot && !is_error {
-            attach_thumbnail_screenshot(relay, session_id, tab_arg, &mut result).await;
+            attach_thumbnail_screenshot(relay, session_id, node_override.as_deref(), tab_arg, &mut result).await;
         }
         return result;
     }
@@ -227,7 +246,16 @@ async fn execute_browser_tool(
         }
     }
 
-    let mut result = match relay.call(session_id, tool, args.clone(), DEFAULT_CALL_TIMEOUT).await {
+    let mut result = match relay
+        .call_with_node(
+            session_id,
+            node_override.as_deref(),
+            tool,
+            args.clone(),
+            DEFAULT_CALL_TIMEOUT,
+        )
+        .await
+    {
         Ok(val) => {
             if val.get("content").and_then(Value::as_array).is_none() {
                 tool_result(
@@ -248,18 +276,23 @@ async fn execute_browser_tool(
 
     if tool == "browser_tabs" && !is_error {
         let action = args.get("action").and_then(Value::as_str).unwrap_or("list");
-        if action == "list" && relay.conn_count() > 1 {
-            if let Some(conn) = relay.for_session(session_id) {
+        if action == "list" && relay.browser_count() > 1 {
+            let shown = match node_override.as_deref() {
+                Some(sel) => relay.match_target(sel).ok(),
+                None => relay.for_session(session_id),
+            };
+            if let Some(target) = shown {
                 if let Some(content) = result.get_mut("content").and_then(Value::as_array_mut) {
                     content.insert(
                         0,
                         json!({
                             "type": "text",
                             "text": format!(
-                                "These are {}'s tabs ({}); {} browsers are connected: use browsers to list them.",
-                                conn.id,
-                                conn.name,
-                                relay.conn_count()
+                                "These are {} [node={}]'s tabs ({}); {} browsers are connected: use browsers to list them.",
+                                target.target_id,
+                                target.node_name,
+                                target.browser_name,
+                                relay.browser_count()
                             )
                         }),
                     );
@@ -276,7 +309,7 @@ async fn execute_browser_tool(
     }
 
     if wants_screenshot && !is_error {
-        attach_thumbnail_screenshot(relay, session_id, tab_arg, &mut result).await;
+        attach_thumbnail_screenshot(relay, session_id, node_override.as_deref(), tab_arg, &mut result).await;
     }
 
     result
@@ -285,6 +318,7 @@ async fn execute_browser_tool(
 async fn attach_thumbnail_screenshot(
     relay: &Arc<BrowserRelay>,
     session_id: &str,
+    node_override: Option<&str>,
     tab_arg: Option<Value>,
     result: &mut Value,
 ) {
@@ -293,8 +327,9 @@ async fn attach_thumbnail_screenshot(
         shot_args.insert("tab".to_string(), tab);
     }
     let Ok(shot_res) = relay
-        .call(
+        .call_with_node(
             session_id,
+            node_override,
             "browser_screenshot",
             Value::Object(shot_args),
             Duration::from_secs(25),

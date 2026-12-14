@@ -1,7 +1,18 @@
 // Browser MCP Service Worker: WebSocket bridge, session tab groups,
 // authoritative permission enforcement, CDP actions, network capture, and Fetch interception.
 
-import { DEFAULT_GATEWAY, DEFAULT_TOKEN } from "./config.js";
+import {
+  DEFAULT_GATEWAY,
+  DEFAULT_NODE_NAME,
+  DEFAULT_PORT_SCAN_COUNT,
+  DEFAULT_PORT_START,
+  DEFAULT_TOKEN,
+} from "./config.js";
+import {
+  candidateStatusEndpoints,
+  chooseDiscoveredNode,
+  parseGatewaySetting,
+} from "./discovery.js";
 import {
   attach,
   detachAll,
@@ -86,14 +97,22 @@ let ws = null;
 let retry = 1000;
 let connecting = false;
 let timer = 0;
-let lastStatus = { connected: false, gateway: DEFAULT_GATEWAY };
+let lastStatus = { connected: false, gateway: DEFAULT_GATEWAY, nodeName: "", hubConnected: false };
 
-async function gatewayURL() {
+async function gatewaySetting() {
   try {
     const { gateway } = await chrome.storage.local.get("gateway");
-    if (gateway) return gateway;
+    return gateway;
   } catch {}
-  return DEFAULT_GATEWAY;
+  return "";
+}
+
+async function configuredNodeName() {
+  try {
+    const { nodeName } = await chrome.storage.local.get("nodeName");
+    if (typeof nodeName === "string") return nodeName.trim();
+  } catch {}
+  return DEFAULT_NODE_NAME;
 }
 
 async function gatewayToken() {
@@ -102,6 +121,51 @@ async function gatewayToken() {
     if (token !== undefined) return token;
   } catch {}
   return DEFAULT_TOKEN || "";
+}
+
+async function probeNodeStatus(endpoint, token) {
+  const controller = new AbortController();
+  const tid = setTimeout(() => controller.abort(), 450);
+  try {
+    const headers = token ? { Authorization: `Bearer ${token}` } : undefined;
+    const res = await fetch(endpoint.statusUrl, {
+      method: "GET",
+      headers,
+      signal: controller.signal,
+    });
+    if (!res.ok) return null;
+    const data = await res.json();
+    if (!data || typeof data.nodeName !== "string") return null;
+    return {
+      port: endpoint.port,
+      gateway: endpoint.gateway,
+      nodeName: data.nodeName,
+      count: typeof data.count === "number" ? data.count : 0,
+      hubConnected: Boolean(data.hubConnected),
+    };
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(tid);
+  }
+}
+
+async function resolveGateway(token, desiredNodeName) {
+  const parsed = parseGatewaySetting(await gatewaySetting());
+  if (parsed.mode === "manual") {
+    return { gateway: parsed.gateway, discoveredNodeName: "" };
+  }
+  const endpoints = candidateStatusEndpoints(DEFAULT_PORT_START, DEFAULT_PORT_SCAN_COUNT);
+  const probes = await Promise.all(endpoints.map((ep) => probeNodeStatus(ep, token)));
+  const picked = chooseDiscoveredNode(probes.filter(Boolean), desiredNodeName);
+  if (picked) {
+    return {
+      gateway: picked.gateway,
+      discoveredNodeName: picked.nodeName,
+      discoveredHubConnected: picked.hubConnected,
+    };
+  }
+  return { gateway: DEFAULT_GATEWAY, discoveredNodeName: "" };
 }
 
 async function updateBadge() {
@@ -133,8 +197,11 @@ function setStatus(s) {
 async function connect() {
   if (connecting || (ws && ws.readyState <= 1)) return;
   connecting = true;
-  const base = await gatewayURL();
+  let base = DEFAULT_GATEWAY;
   const token = await gatewayToken();
+  const nodeName = await configuredNodeName();
+  const resolved = await resolveGateway(token, nodeName);
+  base = resolved.gateway;
   let s;
   try {
     const url =
@@ -144,15 +211,28 @@ async function connect() {
     s = new WebSocket(url);
   } catch (e) {
     connecting = false;
-    setStatus({ connected: false, gateway: base, error: String((e && e.message) || e) });
+    setStatus({
+      connected: false,
+      gateway: base,
+      nodeName: nodeName || resolved.discoveredNodeName || "",
+      hubConnected: false,
+      error: String((e && e.message) || e),
+    });
     return later();
   }
   ws = s;
   s.onopen = () => {
     connecting = false;
     retry = 1000;
-    s.send(JSON.stringify({ type: "hello", version: VERSION, agent: navigator.userAgent }));
-    setStatus({ connected: true, gateway: base });
+    const hello = { type: "hello", version: VERSION, agent: navigator.userAgent };
+    if (nodeName) hello.nodeName = nodeName;
+    s.send(JSON.stringify(hello));
+    setStatus({
+      connected: true,
+      gateway: base,
+      nodeName: nodeName || resolved.discoveredNodeName || "",
+      hubConnected: Boolean(resolved.discoveredHubConnected),
+    });
   };
   s.onmessage = (ev) => {
     let m;
@@ -163,6 +243,26 @@ async function connect() {
     }
     if (m.type === "ping") {
       if (s.readyState === 1) s.send(JSON.stringify({ type: "pong" }));
+      return;
+    }
+    if (m.type === "welcome") {
+      setStatus({
+        ...lastStatus,
+        connected: true,
+        gateway: base,
+        nodeName: m.effectiveNodeName || m.nodeName || lastStatus.nodeName || "",
+        serverNodeName: m.nodeName || "",
+        port: m.port,
+        wsAddr: m.wsAddr || "",
+        hubConnected: Boolean(m.hubConnected),
+      });
+      return;
+    }
+    if (m.type === "hub_status") {
+      setStatus({
+        ...lastStatus,
+        hubConnected: Boolean(m.hubConnected),
+      });
       return;
     }
     if (m.type === "session_closed" && typeof m.session === "string") {
@@ -211,7 +311,7 @@ async function connect() {
   s.onclose = () => {
     connecting = false;
     if (ws === s) ws = null;
-    setStatus({ connected: false, gateway: base });
+    setStatus({ connected: false, gateway: base, nodeName: nodeName || "", hubConnected: false });
     later();
   };
   s.onerror = () => {};
@@ -237,7 +337,7 @@ chrome.runtime.onInstalled.addListener(() => {
 chrome.windows.onRemoved.addListener((winId) => approvals.onWindowRemoved(winId));
 
 chrome.storage.onChanged.addListener((c, area) => {
-  if (area === "local" && (c.gateway || c.token)) {
+  if (area === "local" && (c.gateway || c.token || c.nodeName)) {
     retry = 1000;
     if (ws) ws.close();
     else connect();

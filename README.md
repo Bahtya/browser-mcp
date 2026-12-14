@@ -10,10 +10,10 @@
 [![Release](https://img.shields.io/github/v/release/Bahtya/browser-mcp?color=6366f1)](https://github.com/Bahtya/browser-mcp/releases/latest)
 [![Rust](https://img.shields.io/badge/Rust-Workspace-orange?logo=rust)](Cargo.toml)
 [![Extension](https://img.shields.io/badge/Chromium-MV3%20Extension-4285F4?logo=googlechrome)](extension/manifest.json)
-[![MCP](https://img.shields.io/badge/MCP-2025--03--26-10b981)](crates/server/src/mcp.rs)
+[![MCP](https://img.shields.io/badge/MCP-2025--03--26-10b981)](crates/client/src/mcp.rs)
 [![License](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 
-[English](#-what-real-problems-browser-mcp-solves) · [中文](#-核心能力与解决的实际问题) · [Quick Start](#-quick-start--快速上手) · [31 Actions](#-31-action-tool-reference) · [Security](#-security--permission-guardrails)
+[English](#-what-real-problems-browser-mcp-solves) · [中文](#-核心能力与解决的实际问题) · [Quick Start](#-quick-start--快速上手) · [33 Actions](#-33-action-tool-reference) · [Security](#-security--permission-guardrails)
 
 </div>
 
@@ -23,12 +23,12 @@
 
 Most browser MCP servers either **launch an unauthenticated headless browser** (forcing repetitive logins and triggering bot detection) or **burn massive vision tokens on full-page screenshots** whenever the page uses HTML5 `<canvas>`, SVG diagrams, or SPAs.
 
-**Browser MCP** connects directly to **your already-open Chrome / Edge** over WebSocket + Windows Named Pipe (`\\.\pipe\browser-mcp`), solving four concrete engineering pain points:
+**Browser MCP** connects directly to **1 or N already-open Chrome / Edge browser nodes** over auto-assigned localhost WebSocket ports (`19225–19244`) + a central Windows Named Pipe Hub (`\\.\pipe\browser-mcp`), solving four concrete engineering pain points:
 
 1. **Zero-Vision `<canvas>` & SVG Intelligence (`canvas_text`, `snapshot`)** — Hooks Canvas2D text calls and inspects SVG shapes/connectors directly in the browser, extracting **exact pixel coordinates, spreadsheet `A1` grids, directed `A -> B` edges, `T/B/L/R` shape ports, and layout audits (`overlaps`, `clipped`, `dangling`, `isolated`)** with **zero screenshots, zero OCR, and `evaluate` disabled**.
 2. **Real-Browser Live API Capture & Fetch Mocking (`network`, `network_detail`, `intercept`)** — Debug live XHR/Fetch JSON payloads and WebSocket frames right inside authenticated sessions without setting up Charles/Fiddler HTTPS certificates—while **automatically redacting `Cookie`, `Authorization`, and `Set-Cookie` headers** unless explicitly permitted.
 3. **Isolated Tab Groups & Real Signed-In Sessions (`"MCP"`, `"MCP 2"`, ...)** — AI agents operate inside dedicated background tab groups without hijacking your active tabs. Targeting a user tab opens a safe isolated copy by default.
-4. **Native Rust Animated GIF Recorder (`record`)** — Built straight into `browser-mcp-server` with automatic action keyframing, click highlight rings, bottom progress bar, and static-frame deduplication—**zero OBS or `ffmpeg` required**.
+4. **Native Rust Animated GIF Recorder (`record`)** — Built straight into the `browser-mcp-client` MCP Hub with automatic action keyframing, click highlight rings, bottom progress bar, and static-frame deduplication—**zero OBS or `ffmpeg` required**.
 
 ---
 
@@ -137,18 +137,22 @@ Run multi-step workflows inside real authenticated sessions (`github.com`, inter
 
 ---
 
-## 🏗 Architecture
+## 🏗 Architecture (1 MCP Client Hub + N Browser Environment Nodes)
 
 ```mermaid
 flowchart LR
-  Agent["AI Agent<br/>(Claude Code / Cursor / Codex / Antigravity)"] <-->|"MCP stdio (JSON-RPC 2.0)"| Client["browser-mcp-client<br/>(Rust CLI bridge)"]
-  Client <-->|"Windows Named Pipe<br/>\\\\.\\pipe\\browser-mcp<br/>(local clients only)"| Server["browser-mcp-server<br/>(Rust Relay + GIF Recorder)"]
-  Server <-->|"WebSocket<br/>ws://127.0.0.1:19225/ws/extension"| Ext["Chromium MV3 Extension<br/>(Permissions, Approval Popup, Audit Log)"]
-  Ext <-->|"chrome.debugger (CDP)<br/>Accessibility · Canvas2D · Network · Fetch"| Browser["Real Chrome / Edge<br/>Isolated 'MCP' Tab Groups"]
+  Agent["AI Agent<br/>(Claude Code / Cursor / Codex / Antigravity)"] <-->|"MCP stdio (JSON-RPC 2.0)"| Hub["browser-mcp-client<br/>(1 MCP Hub Server · Named Pipe Server · GIF Recorder)"]
+  Hub <-->|"Windows Named Pipe<br/>\\\\.\\pipe\\browser-mcp<br/>(local clients only)"| Node1["browser-mcp-server #1<br/>--node-name office<br/>(WS :19225)"]
+  Hub <-->|"Windows Named Pipe<br/>\\\\.\\pipe\\browser-mcp"| Node2["browser-mcp-server #N<br/>--node-name sandbox<br/>(auto WS :19226+)"]
+  Node1 <-->|"WebSocket :19225/ws/extension"| Ext1["Extension #1<br/>(nodeName: office)"]
+  Node2 <-->|"WebSocket :19226/ws/extension"| Ext2["Extension #N<br/>(auto-discovers free port)"]
+  Ext1 <-->|"chrome.debugger (CDP)"| B1["Browser Profile #1"]
+  Ext2 <-->|"chrome.debugger (CDP)"| B2["Browser Profile #N"]
 ```
 
-- **Local-only IPC**: `browser-mcp-server` binds a Windows Named Pipe with `reject_remote_clients(true)` and enforces strict WebSocket extension origin checks (`chrome-extension://` / `extension://`) plus optional bearer token authentication (`BROWSER_MCP_TOKEN`).
-- **Session Persistence**: Each stdio client gets an isolated session bound to its own `"MCP"` tab group (`"MCP"`, `"MCP 2"`, ...). Stopping `browser-mcp-client` cleanly releases only its session and any active GIF recording.
+- **1-to-N Inverted Topology**: Your AI Agent spawns **1** `browser-mcp-client` (`MCP stdio` + Windows Named Pipe Hub Server with `reject_remote_clients(true)`). Launch **1 or N** `browser-mcp-server --node-name <name>` nodes alongside your Chrome/Edge profiles; nodes auto-connect and reconnect to the Hub over `\\.\pipe\browser-mcp`.
+- **Conflict-Free Multi-Port Discovery**: Each `browser-mcp-server` node scans `19225..=19244` automatically (or uses `--ext-port <port>`) and exposes `/status` with its `nodeName`. Extensions automatically probe `19225..=19244` to bind matching or unclaimed nodes—or let you set a custom **Node Name** right in the extension popup!
+- **Per-Call & Session Routing**: Call `nodes` or `browsers` to list every node (`n1:b1 [node=office]`, `n2:b1 [node=sandbox]`), `use_node` / `use_browser` to switch your active target, or pass `node: "sandbox"` on any single action. Active sessions stay isolated inside `"MCP"` tab groups with automatic `session_closed` cleanup.
 
 ---
 
@@ -164,15 +168,23 @@ cargo build --release
 ```
 
 Outputs:
-- `target\release\browser-mcp-server.exe` — Background Named Pipe + WebSocket gateway & native GIF encoder
-- `target\release\browser-mcp-client.exe` — Lightweight stdio MCP bridge launched on demand by your AI IDE/agent
+- `target\release\browser-mcp-client.exe` — **MCP Caller Hub** launched over stdio by your AI IDE/agent (serves Named Pipe Hub + GIF Recorder + tool routing across N nodes)
+- `target\release\browser-mcp-server.exe` — **Browser Environment Node** launched per Chrome/Edge profile (`--node-name <name>`, auto-scans free WS port `19225–19244`, connects to the Hub over Named Pipe)
 
-### 2. Load the Chromium MV3 Extension
+### 2. Start One or More Browser Environment Nodes & Load the Extension
 
-1. Open `chrome://extensions` (Chrome) or `edge://extensions` (Microsoft Edge).
+```powershell
+# Single environment:
+.\target\release\browser-mcp-server.exe --node-name office
+
+# Optional second browser environment (auto-binds next free port, e.g. 19226):
+.\target\release\browser-mcp-server.exe --node-name sandbox
+```
+
+1. Open `chrome://extensions` (Chrome) or `edge://extensions` (Microsoft Edge) in each browser profile.
 2. Enable **Developer mode / 开发人员模式**.
 3. Click **Load unpacked / 加载解压缩的扩展程序** and select [`extension/`](extension/).
-4. Start the server (`target\release\browser-mcp-server.exe`), click the **Browser MCP** toolbar icon to verify **Connected**, and customize permissions/domains under **Permissions & Audit** (`options.html`).
+4. Open the **Browser MCP** toolbar icon: leaving **Node WebSocket Address** blank enables automatic port discovery (`19225–19244`), and setting **Node Name** lets this browser identify itself or match a specific `--node-name` node.
 
 ### 3. Configure Your MCP Client (Claude Code, Cursor, Codex, Antigravity)
 
@@ -186,7 +198,7 @@ Outputs:
 }
 ```
 
-Verify IPC & exposed tool metadata from CLI:
+Verify hub configuration & exposed tool metadata from CLI:
 
 ```powershell
 .\target\release\browser-mcp-client.exe --check
@@ -194,25 +206,27 @@ Verify IPC & exposed tool metadata from CLI:
 ```
 
 <details>
-<summary>CLI flags &amp; environment variables (<code>--pipe</code>, <code>--listen</code>, <code>--token</code>)</summary>
+<summary>CLI flags &amp; environment variables (<code>--node-name</code>, <code>--ext-port</code>, <code>--pipe</code>, <code>--listen</code>, <code>--token</code>)</summary>
 
-| Variable / Flag | Default | Purpose |
-| :--- | :--- | :--- |
-| `BROWSER_MCP_PIPE` / `--pipe` | `\\.\pipe\browser-mcp` | Windows Named Pipe path shared between server and stdio bridge |
-| `BROWSER_MCP_LISTEN` / `--listen` | `127.0.0.1:19225` | Extension WebSocket & `/status` HTTP listen address |
-| `BROWSER_MCP_TOKEN` / `--token` | *(unset)* | Optional bearer token (required if `--listen` is non-loopback) |
+| Variable / Flag | Component | Default | Purpose |
+| :--- | :--- | :--- | :--- |
+| `BROWSER_MCP_NODE_NAME` / `--node-name` | `browser-mcp-server` | `node-<port>` | Human-friendly environment identifier for this browser node |
+| `BROWSER_MCP_PORT` / `--ext-port` | `browser-mcp-server` | Auto (`19225–19244`) | Exact loopback WebSocket port for this node's extension |
+| `BROWSER_MCP_PIPE` / `--pipe` | Both | `\\.\pipe\browser-mcp` | Shared Windows Named Pipe between Hub (`client`) and Nodes (`server`) |
+| `BROWSER_MCP_LISTEN` / `--listen` | `browser-mcp-server` | `127.0.0.1:<auto>` | Exact WebSocket & `/status` listen address (overrides `--ext-port`) |
+| `BROWSER_MCP_TOKEN` / `--token` | `browser-mcp-server` | *(unset)* | Optional bearer token (required if `--listen` is non-loopback) |
 
 </details>
 
 ---
 
-## 🧰 31-Action Tool Reference
+## 🧰 33-Action Tool Reference
 
 All capabilities are exposed through a unified, schema-validated `browser` MCP tool (`action` parameter):
 
 | Category | Actions | Highlights |
 | :--- | :--- | :--- |
-| **Tabs & Multi-Browser** | `tabs`, `tab_new`, `tab_select`, `tab_close`, `browsers`, `use_browser` | Automatic `"MCP"` tab-group isolation; foreground activation (`front: true`); switch between connected Chrome/Edge instances |
+| **Tabs & Multi-Node** | `tabs`, `tab_new`, `tab_select`, `tab_close`, `browsers`, `use_browser`, `nodes`, `use_node` | Automatic `"MCP"` tab-group isolation; list online nodes (`nodes`) with WS ports & extension names; switch nodes (`use_node`) or route per-call (`node: "..."`) |
 | **Navigation & Wait** | `navigate`, `back`, `forward`, `reload`, `wait`, `dialog` | Scheme/domain policy enforcement, navigation settle wait, `alert`/`confirm`/`prompt` handling |
 | **Semantic Interaction & Rich Paste** | `snapshot`, `click`, `type`, `paste`, `press`, `hover`, `select`, `scroll`, `drag`, `upload`, `screenshot` | Accessibility tree refs (`e12`), unnamed toolbar `[hint="..."]` & `[active]` states, optional `bounds: true` & `editorState: true`; instant `paste` for Markdown/HTML/GFM tables & direct raster images (`imagePath`) in Word/Docs without touching OS clipboard |
 | **Zero-Vision Canvas & SVG** | `text`, `canvas_text`, `evaluate` | Canvas2D text + pixel coordinates, spreadsheet `A1` grid & safe TSV copy capture, SVG diagram `T/B/L/R` ports, directed edges & layout audit (`overlaps`, `clipped`, `dangling`, `unlabeled`, `isolated`); `evaluate` denied by default |

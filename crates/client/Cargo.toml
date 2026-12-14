@@ -3,14 +3,17 @@ name = "browser-mcp-client"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Lightweight stdio <-> Windows Named Pipe MCP client bridge for browser-mcp-server"
+description = "Browser MCP client hub: MCP stdio server + Windows Named Pipe hub for N browser-mcp-server nodes"
 
 [[bin]]
 name = "browser-mcp-client"
 path = "src/main.rs"
 
 [dependencies]
+base64 = { workspace = true }
 browser-mcp-protocol = { path = "../protocol" }
+image = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true }
+tokio-util = { workspace = true }

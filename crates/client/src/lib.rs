@@ -1,19 +1,28 @@
+pub mod image_util;
+pub mod mcp;
+pub mod pipe_hub;
+pub mod recorder;
+pub mod relay;
+pub mod tools;
+
 use std::env;
 use std::io;
-use std::time::Duration;
+use std::sync::Arc;
 
-use browser_mcp_protocol::{
-    normalize_windows_pipe_name, DEFAULT_PIPE_NAME, DEFAULT_PROTOCOL_VERSION, ENV_PIPE_NAME,
-};
-use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use browser_mcp_protocol::{normalize_windows_pipe_name, DEFAULT_PIPE_NAME, ENV_PIPE_NAME};
+use serde_json::json;
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::sync::Mutex;
+use tokio::task::JoinSet;
+use tokio_util::sync::CancellationToken;
 
-pub const DEFAULT_CONNECT_TIMEOUT_MS: u64 = 3000;
+use crate::mcp::handle_mcp_message;
+use crate::relay::BrowserRelay;
+use crate::tools::browser_one_tool;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClientMode {
-    Bridge,
+    Serve,
     Check,
     ListTools { json: bool },
     Help,
@@ -23,7 +32,6 @@ pub enum ClientMode {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClientConfig {
     pub pipe_override: Option<String>,
-    pub connect_timeout: Duration,
     pub mode: ClientMode,
 }
 
@@ -31,44 +39,27 @@ impl Default for ClientConfig {
     fn default() -> Self {
         Self {
             pipe_override: None,
-            connect_timeout: Duration::from_millis(DEFAULT_CONNECT_TIMEOUT_MS),
-            mode: ClientMode::Bridge,
+            mode: ClientMode::Serve,
         }
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ProbeToolInfo {
-    pub name: String,
-    pub description: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ServerProbeResult {
-    pub pipe_name: String,
-    pub protocol_version: Option<String>,
-    pub server_name: Option<String>,
-    pub server_version: Option<String>,
-    pub tools: Vec<ProbeToolInfo>,
-}
-
 pub fn usage_text() -> &'static str {
-    "Browser MCP Client (Windows Named Pipe <-> MCP stdio bridge)\n\
+    "Browser MCP Client Hub (MCP stdio server <-> Windows Named Pipe hub for N browser-mcp-server nodes)\n\
      \n\
      Usage:\n\
        browser-mcp-client [OPTIONS]\n\
      \n\
      Options:\n\
-       --pipe <name>                 Override Named Pipe path or name (default: \\\\.\\pipe\\browser-mcp)\n\
-       --connect-timeout-ms <ms>     Retry budget when pipe is temporarily busy (default: 3000)\n\
-       --check                       Connect, initialize MCP session, and print server summary\n\
-       --list-tools                  Connect and list tools exposed by browser-mcp-server\n\
-       --json                        Output --list-tools as JSON\n\
-       -V, --version                 Print version and exit\n\
-       -h, --help                    Print this help and exit\n\
+       --pipe <name>     Override Windows Named Pipe path or name (default: \\\\.\\pipe\\browser-mcp)\n\
+       --check           Verify hub configuration and print summary\n\
+       --list-tools      Print MCP tools exposed by browser-mcp-client\n\
+       --json            Output --list-tools as JSON\n\
+       -V, --version     Print version and exit\n\
+       -h, --help        Print this help and exit\n\
      \n\
      Environment:\n\
-       BROWSER_MCP_PIPE              Override Named Pipe path or name"
+       BROWSER_MCP_PIPE  Override Named Pipe path or name"
 }
 
 pub fn parse_args<I, S>(args: I) -> Result<ClientConfig, String>
@@ -101,23 +92,9 @@ where
                     .ok_or_else(|| "missing value for --pipe".to_string())?;
                 config.pipe_override = Some(value);
             }
-            "--connect-timeout-ms" => {
-                let value = iter
-                    .next()
-                    .ok_or_else(|| "missing value for --connect-timeout-ms".to_string())?;
-                let ms = value
-                    .parse::<u64>()
-                    .map_err(|_| format!("invalid --connect-timeout-ms value: {value}"))?;
-                config.connect_timeout = Duration::from_millis(ms);
-            }
             _ => {
                 if let Some(value) = arg.strip_prefix("--pipe=") {
                     config.pipe_override = Some(value.to_string());
-                } else if let Some(value) = arg.strip_prefix("--connect-timeout-ms=") {
-                    let ms = value
-                        .parse::<u64>()
-                        .map_err(|_| format!("invalid --connect-timeout-ms value: {value}"))?;
-                    config.connect_timeout = Duration::from_millis(ms);
                 } else {
                     return Err(format!("unknown argument: {arg}\n\n{}", usage_text()));
                 }
@@ -137,12 +114,15 @@ where
     } else if list_tools {
         ClientMode::ListTools { json: json_output }
     } else {
-        ClientMode::Bridge
+        ClientMode::Serve
     };
     Ok(config)
 }
 
-pub fn resolve_pipe_name(pipe_override: Option<&str>, env_pipe: Option<&str>) -> Result<String, String> {
+pub fn resolve_pipe_name(
+    pipe_override: Option<&str>,
+    env_pipe: Option<&str>,
+) -> Result<String, String> {
     if let Some(raw) = pipe_override.map(str::trim).filter(|v| !v.is_empty()) {
         return normalize_windows_pipe_name(raw);
     }
@@ -152,271 +132,150 @@ pub fn resolve_pipe_name(pipe_override: Option<&str>, env_pipe: Option<&str>) ->
     Ok(DEFAULT_PIPE_NAME.to_string())
 }
 
-#[cfg(windows)]
-pub async fn connect_named_pipe(
-    pipe_name: &str,
-    timeout: Duration,
-) -> Result<tokio::net::windows::named_pipe::NamedPipeClient, String> {
-    use tokio::net::windows::named_pipe::ClientOptions;
-
-    const ERROR_FILE_NOT_FOUND: i32 = 2;
-    const ERROR_PIPE_BUSY: i32 = 231;
-
-    let deadline = tokio::time::Instant::now() + timeout;
-    loop {
-        match ClientOptions::new().open(pipe_name) {
-            Ok(client) => return Ok(client),
-            Err(error) if error.raw_os_error() == Some(ERROR_FILE_NOT_FOUND) => {
-                return Err(format!(
-                    "Cannot connect to Browser MCP server at {pipe_name}. Please start browser-mcp-server first."
-                ));
-            }
-            Err(error) if error.raw_os_error() == Some(ERROR_PIPE_BUSY) => {
-                if tokio::time::Instant::now() >= deadline {
-                    return Err(format!(
-                        "Timed out waiting for busy Named Pipe {pipe_name} after {} ms.",
-                        timeout.as_millis()
-                    ));
-                }
-                tokio::time::sleep(Duration::from_millis(25)).await;
-            }
-            Err(error) => {
-                return Err(format!(
-                    "Failed to connect to Browser MCP Named Pipe {pipe_name}: {error}"
-                ));
-            }
-        }
-    }
-}
-
-#[cfg(not(windows))]
-pub async fn connect_named_pipe(
-    _pipe_name: &str,
-    _timeout: Duration,
-) -> Result<tokio::io::DuplexStream, String> {
-    Err("Windows Named Pipe IPC is only supported on Windows".to_string())
-}
-
-async fn pump_and_flush<R, W>(mut reader: R, mut writer: W) -> io::Result<()>
+pub async fn serve_mcp_stdio_stream<R, W>(
+    input: R,
+    output: W,
+    relay: Arc<BrowserRelay>,
+    session_id: &str,
+    shutdown: CancellationToken,
+) -> io::Result<()>
 where
     R: AsyncRead + Unpin,
-    W: AsyncWrite + Unpin,
+    W: AsyncWrite + Unpin + Send + 'static,
 {
-    let mut buffer = [0u8; 16 * 1024];
-    loop {
-        let count = reader.read(&mut buffer).await?;
-        if count == 0 {
-            return Ok(());
-        }
-        writer.write_all(&buffer[..count]).await?;
-        writer.flush().await?;
-    }
-}
-
-/// Bridges an MCP stdio stream pair with a bidirectional Named Pipe transport.
-pub async fn bridge_streams<R, W, S>(input: R, mut output: W, transport: S) -> io::Result<()>
-where
-    R: AsyncRead + Unpin,
-    W: AsyncWrite + Unpin,
-    S: AsyncRead + AsyncWrite + Unpin,
-{
-    let (pipe_read, mut pipe_write) = tokio::io::split(transport);
-    let mut stdin_to_pipe = Box::pin(pump_and_flush(input, &mut pipe_write));
-    let mut pipe_to_stdout = Box::pin(pump_and_flush(pipe_read, &mut output));
-
-    tokio::select! {
-        stdin_res = &mut stdin_to_pipe => {
-            stdin_res?;
-            drop(stdin_to_pipe);
-            let _ = pipe_write.shutdown().await;
-            let _ = tokio::time::timeout(Duration::from_millis(500), pipe_to_stdout).await;
-            Ok(())
-        }
-        pipe_res = &mut pipe_to_stdout => {
-            pipe_res?;
-            Ok(())
-        }
-    }
-}
-
-async fn write_json_line<W: AsyncWrite + Unpin>(writer: &mut W, payload: &Value) -> Result<(), String> {
-    let mut line = serde_json::to_vec(payload).map_err(|e| e.to_string())?;
-    line.push(b'\n');
-    writer
-        .write_all(&line)
-        .await
-        .map_err(|e| format!("failed to write MCP request: {e}"))?;
-    writer
-        .flush()
-        .await
-        .map_err(|e| format!("failed to flush MCP request: {e}"))?;
-    Ok(())
-}
-
-async fn read_json_response_for_id<R: AsyncRead + Unpin>(
-    reader: &mut BufReader<R>,
-    expected_id: u64,
-) -> Result<Value, String> {
+    relay.register_session(session_id);
+    let writer = Arc::new(Mutex::new(output));
+    let mut reader = BufReader::new(input);
     let mut line = String::new();
+    let mut tasks = JoinSet::new();
+
     loop {
+        while tasks.try_join_next().is_some() {}
         line.clear();
-        let bytes = reader
-            .read_line(&mut line)
-            .await
-            .map_err(|e| format!("failed to read MCP response: {e}"))?;
+
+        let bytes = tokio::select! {
+            _ = shutdown.cancelled() => break,
+            res = reader.read_line(&mut line) => res?,
+        };
+
         if bytes == 0 {
-            return Err("Browser MCP server closed the connection before responding".to_string());
+            break;
         }
+
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
-        let message: Value = serde_json::from_str(trimmed)
-            .map_err(|e| format!("invalid JSON-RPC response from server: {e}"))?;
-        if message.get("id").and_then(Value::as_u64) != Some(expected_id) {
-            continue;
-        }
-        if let Some(error) = message.get("error") {
-            return Err(format!("MCP server returned error for request {expected_id}: {error}"));
-        }
-        return message
-            .get("result")
-            .cloned()
-            .ok_or_else(|| format!("MCP response {expected_id} missing result field"));
-    }
-}
 
-pub async fn probe_mcp_stream<S>(stream: S, pipe_name: String) -> Result<ServerProbeResult, String>
-where
-    S: AsyncRead + AsyncWrite + Unpin,
-{
-    let (read_half, mut write_half) = tokio::io::split(stream);
-    let mut reader = BufReader::new(read_half);
+        let req_line = trimmed.to_string();
+        let relay = relay.clone();
+        let session = session_id.to_string();
+        let writer = writer.clone();
 
-    write_json_line(
-        &mut write_half,
-        &json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "initialize",
-            "params": {
-                "protocolVersion": DEFAULT_PROTOCOL_VERSION,
-                "capabilities": {},
-                "clientInfo": {
-                    "name": "browser-mcp-client",
-                    "version": env!("CARGO_PKG_VERSION"),
+        tasks.spawn(async move {
+            if let Some(resp) = handle_mcp_message(&relay, &session, &req_line).await {
+                let mut w = writer.lock().await;
+                if w.write_all(resp.as_bytes()).await.is_ok()
+                    && w.write_all(b"\n").await.is_ok()
+                {
+                    let _ = w.flush().await;
                 }
             }
-        }),
-    )
-    .await?;
+        });
+    }
 
-    let init_result = tokio::time::timeout(
-        Duration::from_secs(5),
-        read_json_response_for_id(&mut reader, 1),
-    )
-    .await
-    .map_err(|_| "Timed out waiting for MCP initialize response".to_string())??;
-
-    write_json_line(
-        &mut write_half,
-        &json!({
-            "jsonrpc": "2.0",
-            "method": "notifications/initialized"
-        }),
-    )
-    .await?;
-
-    write_json_line(
-        &mut write_half,
-        &json!({
-            "jsonrpc": "2.0",
-            "id": 2,
-            "method": "tools/list",
-            "params": {}
-        }),
-    )
-    .await?;
-
-    let tools_result = tokio::time::timeout(
-        Duration::from_secs(5),
-        read_json_response_for_id(&mut reader, 2),
-    )
-    .await
-    .map_err(|_| "Timed out waiting for MCP tools/list response".to_string())??;
-
-    let tools = tools_result
-        .get("tools")
-        .and_then(Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(|item| {
-                    let name = item.get("name")?.as_str()?.to_string();
-                    let description = item
-                        .get("description")
-                        .and_then(Value::as_str)
-                        .map(str::to_string);
-                    Some(ProbeToolInfo { name, description })
-                })
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-
-    Ok(ServerProbeResult {
-        pipe_name,
-        protocol_version: init_result
-            .get("protocolVersion")
-            .and_then(Value::as_str)
-            .map(str::to_string),
-        server_name: init_result
-            .get("serverInfo")
-            .and_then(|s| s.get("name"))
-            .and_then(Value::as_str)
-            .map(str::to_string),
-        server_version: init_result
-            .get("serverInfo")
-            .and_then(|s| s.get("version"))
-            .and_then(Value::as_str)
-            .map(str::to_string),
-        tools,
-    })
+    while tasks.join_next().await.is_some() {}
+    relay.cleanup_session(session_id);
+    Ok(())
 }
 
 pub async fn run_client(config: ClientConfig) -> Result<(), String> {
     let env_pipe = env::var(ENV_PIPE_NAME).ok();
     let pipe_name = resolve_pipe_name(config.pipe_override.as_deref(), env_pipe.as_deref())?;
-    let pipe = connect_named_pipe(&pipe_name, config.connect_timeout).await?;
 
     match config.mode {
-        ClientMode::Bridge => bridge_streams(tokio::io::stdin(), tokio::io::stdout(), pipe)
-            .await
-            .map_err(|e| format!("MCP bridge error: {e}")),
+        ClientMode::Serve => {
+            let relay = BrowserRelay::new();
+
+            #[cfg(windows)]
+            let first_pipe = pipe_hub::bind_named_pipe(&pipe_name)
+                .map_err(|e| format!("failed to bind Windows Named Pipe hub {pipe_name}: {e}"))?;
+
+            let shutdown = CancellationToken::new();
+            let sig_token = shutdown.clone();
+            tokio::spawn(async move {
+                if tokio::signal::ctrl_c().await.is_ok() {
+                    sig_token.cancel();
+                }
+            });
+
+            eprintln!("[browser-mcp-hub] Named Pipe hub listening on {pipe_name}");
+            eprintln!("[browser-mcp-hub] MCP stdio ready (waiting for browser-mcp-server nodes)");
+
+            #[cfg(windows)]
+            let hub_task = {
+                let hub_relay = relay.clone();
+                let hub_pipe = pipe_name.clone();
+                let hub_shutdown = shutdown.clone();
+                tokio::spawn(async move {
+                    pipe_hub::serve_named_pipe_hub(hub_relay, hub_pipe, first_pipe, hub_shutdown)
+                        .await
+                })
+            };
+
+            #[cfg(not(windows))]
+            return Err("Windows Named Pipe IPC is only supported on Windows".to_string());
+
+            let stdio_res = serve_mcp_stdio_stream(
+                tokio::io::stdin(),
+                tokio::io::stdout(),
+                relay,
+                "mcp-stdio",
+                shutdown.clone(),
+            )
+            .await;
+
+            shutdown.cancel();
+
+            #[cfg(windows)]
+            {
+                let hub_res = hub_task
+                    .await
+                    .map_err(|e| format!("Named Pipe hub task panicked: {e}"))?;
+                if let Err(e) = hub_res {
+                    return Err(format!("Named Pipe hub error: {e}"));
+                }
+            }
+
+            stdio_res.map_err(|e| format!("MCP stdio error: {e}"))
+        }
         ClientMode::Check => {
-            let probe = probe_mcp_stream(pipe, pipe_name).await?;
-            println!("Browser MCP IPC check succeeded.");
-            println!("Pipe: {}", probe.pipe_name);
-            if let (Some(name), Some(ver)) = (&probe.server_name, &probe.server_version) {
-                println!("Server: {name} v{ver}");
-            }
-            if let Some(proto) = &probe.protocol_version {
-                println!("MCP protocolVersion: {proto}");
-            }
-            println!("Exposed tools ({}):", probe.tools.len());
-            for t in &probe.tools {
-                println!("  - {}", t.name);
-            }
+            let tool = browser_one_tool();
+            println!("Browser MCP client hub configuration OK.");
+            println!("Hub Named Pipe: {pipe_name}");
+            println!(
+                "Server: browser-mcp v{} (role=hub, tools=1 [{}])",
+                env!("CARGO_PKG_VERSION"),
+                tool["name"].as_str().unwrap_or("browser")
+            );
             Ok(())
         }
         ClientMode::ListTools { json: as_json } => {
-            let probe = probe_mcp_stream(pipe, pipe_name).await?;
+            let tool = browser_one_tool();
             if as_json {
-                let out = serde_json::to_string_pretty(&probe).map_err(|e| e.to_string())?;
+                let payload = json!({
+                    "pipe_name": pipe_name,
+                    "server_name": "browser-mcp",
+                    "server_version": env!("CARGO_PKG_VERSION"),
+                    "tools": [{
+                        "name": tool["name"],
+                        "description": tool["description"],
+                    }],
+                });
+                let out = serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?;
                 println!("{out}");
             } else {
-                for t in &probe.tools {
-                    println!("{}", t.name);
-                }
+                println!("{}", tool["name"].as_str().unwrap_or("browser"));
             }
             Ok(())
         }
@@ -427,13 +286,13 @@ pub async fn run_client(config: ClientConfig) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::Value;
 
     #[test]
     fn parses_cli_flags_and_modes() {
-        let bridge = parse_args(["--pipe", "my-pipe", "--connect-timeout-ms=1500"]).unwrap();
-        assert_eq!(bridge.mode, ClientMode::Bridge);
-        assert_eq!(bridge.pipe_override.as_deref(), Some("my-pipe"));
-        assert_eq!(bridge.connect_timeout, Duration::from_millis(1500));
+        let serve = parse_args(["--pipe", "my-hub"]).unwrap();
+        assert_eq!(serve.mode, ClientMode::Serve);
+        assert_eq!(serve.pipe_override.as_deref(), Some("my-hub"));
 
         let check = parse_args(["--check"]).unwrap();
         assert_eq!(check.mode, ClientMode::Check);
@@ -462,38 +321,36 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bridge_streams_relays_both_directions() {
-        let (client_io, server_io) = tokio::io::duplex(4096);
-        let (stdin_w, stdin_r) = tokio::io::duplex(4096);
-        let (stdout_w, stdout_r) = tokio::io::duplex(4096);
+    async fn stdio_stream_serves_mcp_initialize_and_cleans_up_session() {
+        let relay = BrowserRelay::new();
+        let (in_w, in_r) = tokio::io::duplex(4096);
+        let (out_w, out_r) = tokio::io::duplex(4096);
+        let shutdown = CancellationToken::new();
 
-        let bridge = tokio::spawn(bridge_streams(stdin_r, stdout_w, client_io));
-
-        let server = tokio::spawn(async move {
-            let (sr, mut sw) = tokio::io::split(server_io);
-            let mut reader = BufReader::new(sr);
-            let mut line = String::new();
-            let n = reader.read_line(&mut line).await.unwrap();
-            assert!(n > 0);
-            assert_eq!(line.trim(), r#"{"id":1,"method":"ping"}"#);
-            sw.write_all(b"{\"id\":1,\"result\":{}}\n").await.unwrap();
-            sw.flush().await.unwrap();
+        let task = tokio::spawn({
+            let relay = relay.clone();
+            let shutdown = shutdown.clone();
+            async move { serve_mcp_stdio_stream(in_r, out_w, relay, "mcp-stdio", shutdown).await }
         });
 
-        let mut stdin_w = stdin_w;
-        stdin_w
-            .write_all(b"{\"id\":1,\"method\":\"ping\"}\n")
-            .await
-            .unwrap();
-        stdin_w.flush().await.unwrap();
+        let mut in_w = in_w;
+        in_w.write_all(
+            b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\"}}\n",
+        )
+        .await
+        .unwrap();
+        in_w.flush().await.unwrap();
 
-        let mut stdout_reader = BufReader::new(stdout_r);
+        let mut reader = BufReader::new(out_r);
         let mut reply = String::new();
-        stdout_reader.read_line(&mut reply).await.unwrap();
-        assert_eq!(reply.trim(), r#"{"id":1,"result":{}}"#);
+        reader.read_line(&mut reply).await.unwrap();
+        let v: Value = serde_json::from_str(reply.trim()).unwrap();
+        assert_eq!(v["id"], 1);
+        assert_eq!(v["result"]["serverInfo"]["name"], "browser-mcp");
 
-        drop(stdin_w);
-        bridge.await.unwrap().unwrap();
-        server.await.unwrap();
+        assert_eq!(relay.active_sessions(), vec!["mcp-stdio"]);
+        drop(in_w);
+        task.await.unwrap().unwrap();
+        assert!(relay.active_sessions().is_empty());
     }
 }

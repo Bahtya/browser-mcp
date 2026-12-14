@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, Query, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
@@ -15,13 +15,13 @@ use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use crate::relay::BrowserRelay;
+use crate::node_relay::NodeRelay;
 
 pub const MAX_WS_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Clone)]
 pub struct WsServerState {
-    pub relay: Arc<BrowserRelay>,
+    pub relay: Arc<NodeRelay>,
     pub token: Option<String>,
     pub allow_any_origin: bool,
 }
@@ -29,7 +29,10 @@ pub struct WsServerState {
 pub fn build_router(state: WsServerState) -> Router {
     Router::new()
         .route(WS_EXTENSION_PATH, get(ws_extension_handler))
-        .route(HTTP_STATUS_PATH, get(status_handler))
+        .route(
+            HTTP_STATUS_PATH,
+            get(status_handler).options(status_options_handler),
+        )
         .with_state(state)
 }
 
@@ -46,6 +49,18 @@ pub async fn serve_ws(
         .await
 }
 
+async fn status_options_handler() -> Response {
+    (
+        StatusCode::NO_CONTENT,
+        [
+            (header::ACCESS_CONTROL_ALLOW_ORIGIN, "*"),
+            (header::ACCESS_CONTROL_ALLOW_HEADERS, "Authorization"),
+            (header::ACCESS_CONTROL_ALLOW_METHODS, "GET, OPTIONS"),
+        ],
+    )
+        .into_response()
+}
+
 async fn status_handler(
     State(state): State<WsServerState>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
@@ -54,7 +69,14 @@ async fn status_handler(
     if !addr.ip().is_loopback() && !authorized(&state.token, &headers, None) {
         return (StatusCode::FORBIDDEN, "forbidden").into_response();
     }
-    Json(state.relay.status_snapshot()).into_response()
+    (
+        [
+            (header::ACCESS_CONTROL_ALLOW_ORIGIN, "*"),
+            (header::ACCESS_CONTROL_ALLOW_HEADERS, "Authorization"),
+        ],
+        Json(state.relay.status_snapshot()),
+    )
+        .into_response()
 }
 
 async fn ws_extension_handler(
@@ -124,7 +146,7 @@ fn authorized(expected: &Option<String>, headers: &HeaderMap, query_token: Optio
     false
 }
 
-async fn handle_extension_socket(socket: WebSocket, relay: Arc<BrowserRelay>) {
+async fn handle_extension_socket(socket: WebSocket, relay: Arc<NodeRelay>) {
     let (mut ws_tx, mut ws_rx) = socket.split();
     let (tx, mut rx) = mpsc::unbounded_channel::<String>();
 
@@ -161,14 +183,19 @@ async fn handle_extension_socket(socket: WebSocket, relay: Arc<BrowserRelay>) {
                     .and_then(Value::as_str)
                     .unwrap_or("Chromium")
                     .to_string();
+                let ext_node_name = v
+                    .get("nodeName")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
                 if conn_id.is_none() {
-                    let conn = relay.add_conn(version.clone(), agent, tx.clone());
-                    relay.sync_sessions_to(&conn);
+                    let conn = relay.add_ext_conn(version.clone(), agent, ext_node_name, tx.clone());
                     eprintln!(
-                        "[browser-mcp] browser {} ({}) connected, ext v{}",
-                        conn.id, conn.name, version
+                        "[browser-mcp-node] browser {} ({}) connected on {}, ext v{}",
+                        conn.browser_id, conn.name, relay.ws_addr(), version
                     );
-                    conn_id = Some(conn.id.clone());
+                    conn_id = Some(conn.browser_id.clone());
                 }
             }
             Some("ping") => {
@@ -177,15 +204,15 @@ async fn handle_extension_socket(socket: WebSocket, relay: Arc<BrowserRelay>) {
             _ => {
                 if let Some(id) = v.get("id").and_then(Value::as_str) {
                     let result = v.get("result").cloned().unwrap_or(Value::Null);
-                    relay.resolve_answer(id, result);
+                    relay.resolve_ext_answer(id, result);
                 }
             }
         }
     }
 
     if let Some(id) = conn_id {
-        relay.remove_conn(&id);
-        eprintln!("[browser-mcp] browser {id} disconnected");
+        relay.remove_ext_conn(&id);
+        eprintln!("[browser-mcp-node] browser {id} disconnected");
     }
     writer.abort();
 }

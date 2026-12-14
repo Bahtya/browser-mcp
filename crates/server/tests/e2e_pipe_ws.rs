@@ -3,25 +3,29 @@ use std::time::Duration;
 
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine;
-use browser_mcp_client::{connect_named_pipe, probe_mcp_stream};
-use browser_mcp_server::pipe_server::{bind_named_pipe, serve_named_pipe_on_first_instance};
-use browser_mcp_server::relay::BrowserRelay;
+use browser_mcp_client::pipe_hub::{bind_named_pipe, serve_named_pipe_hub};
+use browser_mcp_client::relay::BrowserRelay as HubRelay;
+use browser_mcp_client::serve_mcp_stdio_stream;
+use browser_mcp_server::bind_ws_listener;
+use browser_mcp_server::node_relay::NodeRelay;
+use browser_mcp_server::pipe_client::{run_named_pipe_client_loop, run_node_stream};
 use browser_mcp_server::ws_server::{serve_ws, WsServerState};
 use futures_util::{SinkExt, StreamExt};
 use image::codecs::gif::GifDecoder;
 use image::{AnimationDecoder, ImageFormat, RgbImage};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::TcpListener;
+use tokio::net::windows::named_pipe::ClientOptions;
+use tokio::sync::mpsc;
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-fn test_png_base64(width: u32, height: u32) -> String {
+fn test_png_base64(width: u32, height: u32, blue: u8) -> String {
     let img = RgbImage::from_fn(width, height, |x, y| {
-        image::Rgb([(x % 256) as u8, (y % 256) as u8, 64])
+        image::Rgb([(x % 256) as u8, (y % 256) as u8, blue])
     });
     let mut bytes = Cursor::new(Vec::new());
     image::DynamicImage::ImageRgb8(img)
@@ -47,69 +51,83 @@ async fn recv_line<R: tokio::io::AsyncRead + Unpin>(r: &mut BufReader<R>) -> Val
 async fn spawn_mock_extension(
     ws_url: &str,
     ua: &str,
+    ext_node_name: Option<&str>,
     origin: Option<&str>,
+    lifecycle_tx: Option<mpsc::UnboundedSender<Value>>,
+    stall_evaluate: bool,
 ) -> tokio::task::JoinHandle<()> {
     let mut req = ws_url.into_client_request().unwrap();
     if let Some(orig) = origin {
-        req.headers_mut()
-            .insert("Origin", orig.parse().unwrap());
+        req.headers_mut().insert("Origin", orig.parse().unwrap());
     }
     let (mut ws, _) = connect_async(req).await.unwrap();
-    ws.send(Message::Text(
-        json!({
-            "type": "hello",
-            "version": "0.1.0",
-            "agent": ua,
-        })
-        .to_string()
-        .into(),
-    ))
-    .await
-    .unwrap();
+    let mut hello = json!({
+        "type": "hello",
+        "version": "0.2.0",
+        "agent": ua,
+    });
+    if let Some(name) = ext_node_name {
+        hello["nodeName"] = json!(name);
+    }
+    ws.send(Message::Text(hello.to_string().into()))
+        .await
+        .unwrap();
 
-    let shot_b64 = test_png_base64(1600, 900);
+    let shot_b64_a = test_png_base64(800, 500, 64);
+    let shot_b64_b = test_png_base64(800, 500, 200);
     let ua = ua.to_string();
+    let ext_tag = ext_node_name.unwrap_or("").to_string();
 
     tokio::spawn(async move {
+        let mut shot_n = 0usize;
         while let Some(Ok(msg)) = ws.next().await {
             let Message::Text(text) = msg else { continue };
             let Ok(v) = serde_json::from_str::<Value>(&text) else {
                 continue;
             };
-            if v.get("type").and_then(Value::as_str) == Some("ping") {
+            let msg_type = v.get("type").and_then(Value::as_str);
+            if msg_type == Some("ping") {
                 let _ = ws
                     .send(Message::Text(json!({ "type": "pong" }).to_string().into()))
                     .await;
                 continue;
             }
+            if matches!(msg_type, Some("welcome" | "hub_status" | "session_closed" | "sessions_sync")) {
+                if let Some(ltx) = &lifecycle_tx {
+                    let _ = ltx.send(v);
+                }
+                continue;
+            }
+
             let Some(id) = v.get("id").and_then(Value::as_str) else {
                 continue;
             };
             let tool = v.get("tool").and_then(Value::as_str).unwrap_or("");
             let session = v.get("session").and_then(Value::as_str).unwrap_or("");
-            let args = v.get("args").cloned().unwrap_or_else(|| json!({}));
+
+            if tool == "browser_evaluate" && stall_evaluate {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                continue;
+            }
 
             let result = match tool {
-                "browser_screenshot" => json!({
-                    "content": [
-                        { "type": "image", "data": shot_b64, "mimeType": "image/png" },
-                        { "type": "text", "text": "t1: Example" }
-                    ]
-                }),
-                "browser_network" => json!({
-                    "content": [
-                        { "type": "text", "text": format!("session={session} filter={}", args.get("filter").and_then(Value::as_str).unwrap_or("")) }
-                    ]
-                }),
-                "browser_evaluate" => json!({
-                    "isError": true,
-                    "content": [
-                        { "type": "text", "text": "PERMISSION_DENIED: User rejected evaluate on example.com" }
-                    ]
-                }),
+                "browser_screenshot" => {
+                    shot_n += 1;
+                    let img = if shot_n % 2 == 1 {
+                        &shot_b64_a
+                    } else {
+                        &shot_b64_b
+                    };
+                    json!({
+                        "content": [
+                            { "type": "image", "data": img, "mimeType": "image/png" },
+                            { "type": "text", "text": format!("shot:{shot_n}") }
+                        ]
+                    })
+                }
                 _ => json!({
                     "content": [
-                        { "type": "text", "text": format!("ok:{tool}:{session}:{ua}") }
+                        { "type": "text", "text": format!("ok:{tool}:{session}:{ua}:{ext_tag}") }
                     ]
                 }),
             };
@@ -123,425 +141,430 @@ async fn spawn_mock_extension(
     })
 }
 
-#[tokio::test]
-async fn e2e_named_pipe_and_ws_relay_flow() {
-    let relay = BrowserRelay::new();
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let pipe_name = format!(r"\\.\pipe\browser-mcp-test-{}", Uuid::new_v4());
-    let first_pipe = bind_named_pipe(&pipe_name).unwrap();
-
-    let shutdown = CancellationToken::new();
+async fn start_node(
+    node_name: &str,
+    pipe_name: &str,
+    shutdown: CancellationToken,
+) -> (std::sync::Arc<NodeRelay>, String, tokio::task::JoinHandle<()>, tokio::task::JoinHandle<()>) {
+    let (listener, local_addr, _) = bind_ws_listener(Some("127.0.0.1:0"), None).await.unwrap();
+    let ws_url = format!("ws://{local_addr}/ws/extension");
+    let relay = NodeRelay::new(node_name.to_string(), local_addr.to_string(), local_addr.port());
     let ws_state = WsServerState {
         relay: relay.clone(),
-        token: Some("secret-token".to_string()),
+        token: None,
         allow_any_origin: false,
     };
+    let ws_task = tokio::spawn({
+        let s = shutdown.clone();
+        async move { serve_ws(ws_state, listener, s).await.unwrap() }
+    });
+    let mut pipe_stream_opt = None;
+    for _ in 0..100 {
+        match ClientOptions::new().open(pipe_name) {
+            Ok(s) => {
+                pipe_stream_opt = Some(s);
+                break;
+            }
+            Err(e) if matches!(e.raw_os_error(), Some(2) | Some(231)) => {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            Err(e) => panic!("failed to open pipe {pipe_name}: {e}"),
+        }
+    }
+    let pipe_stream = pipe_stream_opt.expect("timed out opening pipe in start_node");
+    let pipe_task = tokio::spawn({
+        let r = relay.clone();
+        let s = shutdown.clone();
+        async move { run_node_stream(pipe_stream, r, s).await }
+    });
+    (relay, ws_url, ws_task, pipe_task)
+}
 
-    let ws_task = tokio::spawn(serve_ws(ws_state, listener, shutdown.clone()));
-    let pipe_task = tokio::spawn(serve_named_pipe_on_first_instance(
-        relay.clone(),
+#[tokio::test]
+async fn e2e_multi_node_named_pipe_and_ws_routing() {
+    let shutdown = CancellationToken::new();
+    let pipe_name = format!(r"\\.\pipe\browser-mcp-e2e-{}", Uuid::new_v4());
+    let first_pipe = bind_named_pipe(&pipe_name).unwrap();
+    let hub_relay = HubRelay::new();
+
+    let hub_task = tokio::spawn(serve_named_pipe_hub(
+        hub_relay.clone(),
         pipe_name.clone(),
         first_pipe,
         shutdown.clone(),
     ));
 
-    // Reject missing token and non-extension origin.
-    let bad_origin = format!("ws://{addr}/ws/extension?token=secret-token")
-        .into_client_request()
-        .unwrap();
-    assert!(connect_async(bad_origin).await.is_err());
+    let (stdin_w, stdin_r) = tokio::io::duplex(64 * 1024);
+    let (stdout_w, stdout_r) = tokio::io::duplex(64 * 1024);
+    let mcp_task = tokio::spawn({
+        let r = hub_relay.clone();
+        let s = shutdown.clone();
+        async move { serve_mcp_stdio_stream(stdin_r, stdout_w, r, "mcp-stdio", s).await.unwrap() }
+    });
 
-    let mut bad_token = format!("ws://{addr}/ws/extension?token=wrong")
-        .into_client_request()
-        .unwrap();
-    bad_token
-        .headers_mut()
-        .insert("Origin", "chrome-extension://test".parse().unwrap());
-    assert!(connect_async(bad_token).await.is_err());
+    // Start two distinct browser-mcp-server nodes (auto-assigned non-conflicting ports)
+    let (_r1, ws1_url, ws1_task, p1_task) = start_node("office", &pipe_name, shutdown.clone()).await;
+    let (_r2, ws2_url, ws2_task, p2_task) = start_node("sandbox", &pipe_name, shutdown.clone()).await;
+    assert_ne!(ws1_url, ws2_url);
 
-    // Connect two mock browsers (Chrome then Edge).
-    let ws_url = format!("ws://{addr}/ws/extension?token=secret-token");
-    let _ext1 = spawn_mock_extension(
-        &ws_url,
-        "Mozilla/5.0 Chrome/131.0.0.0 Safari/537.36",
-        Some("chrome-extension://ext1"),
-    )
-    .await;
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    let _ext2 = spawn_mock_extension(
-        &ws_url,
+    // Non-extension origin must still be rejected
+    let bad_req = ws1_url.as_str().into_client_request().unwrap();
+    assert!(connect_async(bad_req).await.is_err());
+
+    let (ltx1, mut lrx1) = mpsc::unbounded_channel();
+    let (ltx2, mut lrx2) = mpsc::unbounded_channel();
+    let ext1 = spawn_mock_extension(
+        &ws1_url,
         "Mozilla/5.0 Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0",
-        Some("chrome-extension://ext2"),
+        Some("edge-office"),
+        Some("chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+        Some(ltx1),
+        false,
     )
     .await;
-    tokio::time::sleep(Duration::from_millis(80)).await;
-    assert_eq!(relay.conn_count(), 2);
-
-    // 1. Run client probe helper (--check / --list-tools core) over Named Pipe.
-    let probe_pipe = connect_named_pipe(&pipe_name, Duration::from_secs(2))
-        .await
-        .unwrap();
-    let probe = probe_mcp_stream(probe_pipe, pipe_name.clone())
-        .await
-        .unwrap();
-    assert_eq!(probe.server_name.as_deref(), Some("browser-mcp"));
-    assert_eq!(probe.tools.len(), 1);
-    assert_eq!(probe.tools[0].name, "browser");
-
-    // 2. Open two concurrent Named Pipe sessions and verify session isolation & tools.
-    let p1 = connect_named_pipe(&pipe_name, Duration::from_secs(2))
-        .await
-        .unwrap();
-    let p2 = connect_named_pipe(&pipe_name, Duration::from_secs(2))
-        .await
-        .unwrap();
-
-    let (r1, mut w1) = tokio::io::split(p1);
-    let (r2, mut w2) = tokio::io::split(p2);
-    let mut r1 = BufReader::new(r1);
-    let mut r2 = BufReader::new(r2);
-
-    // Session 1 initializes, sends notification (no reply expected), then lists browsers.
-    send_line(
-        &mut w1,
-        &json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "protocolVersion": "2025-03-26" } }),
+    let ext2 = spawn_mock_extension(
+        &ws2_url,
+        "Mozilla/5.0 Chrome/132.0.0.0 Safari/537.36",
+        None,
+        Some("chrome-extension://bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"),
+        Some(ltx2),
+        false,
     )
     .await;
-    let init1 = recv_line(&mut r1).await;
-    assert_eq!(init1["id"], 1);
+
+    // Wait for both welcome events + hub registration of both browsers
+    let welcome1 = tokio::time::timeout(Duration::from_secs(2), lrx1.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(welcome1["type"], "welcome");
+    assert_eq!(welcome1["effectiveNodeName"], "edge-office");
+    let _ = tokio::time::timeout(Duration::from_secs(2), lrx2.recv())
+        .await
+        .unwrap()
+        .unwrap();
+
+    for _ in 0..40 {
+        if hub_relay.browser_count() == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(hub_relay.node_count(), 2);
+    assert_eq!(hub_relay.browser_count(), 2);
+
+    let mut mcp_in = stdin_w;
+    let mut mcp_out = BufReader::new(stdout_r);
+
     send_line(
-        &mut w1,
+        &mut mcp_in,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "protocolVersion": "2025-03-26" }
+        }),
+    )
+    .await;
+    let init = recv_line(&mut mcp_out).await;
+    assert_eq!(init["result"]["serverInfo"]["name"], "browser-mcp");
+
+    send_line(
+        &mut mcp_in,
         &json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
     )
     .await;
 
-    // Session 1 switches to Chrome (b1); Session 2 stays on latest (Edge, b2).
     send_line(
-        &mut w1,
-        &json!({
-            "jsonrpc": "2.0",
-            "id": 2,
-            "method": "tools/call",
-            "params": { "name": "browser", "arguments": { "action": "use_browser", "browser": "chrome" } }
-        }),
+        &mut mcp_in,
+        &json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {} }),
     )
     .await;
-    let use_resp = recv_line(&mut r1).await;
-    assert!(use_resp["result"]["content"][0]["text"]
-        .as_str()
-        .unwrap()
-        .contains("b1 (Chrome 131)"));
+    let list_resp = recv_line(&mut mcp_out).await;
+    assert_eq!(list_resp["result"]["tools"][0]["name"], "browser");
+    assert!(list_resp["result"]["tools"][0]["inputSchema"]["properties"]["node"].is_object());
 
-    // Session 1 calls network with screenshot: true -> goes to b1 and attaches resized JPEG.
+    // List browsers across both nodes
     send_line(
-        &mut w1,
+        &mut mcp_in,
         &json!({
             "jsonrpc": "2.0",
             "id": 3,
             "method": "tools/call",
-            "params": { "name": "browser", "arguments": { "action": "network", "filter": "/api/", "screenshot": true } }
+            "params": { "name": "browser", "arguments": { "action": "browsers" } }
         }),
     )
     .await;
-    let net_resp = recv_line(&mut r1).await;
-    let content = net_resp["result"]["content"].as_array().unwrap();
-    assert_eq!(content.len(), 2);
-    let text1 = content[0]["text"].as_str().unwrap();
-    assert!(text1.contains("filter=/api/"));
-    assert_eq!(content[1]["type"], "image");
-    assert_eq!(content[1]["mimeType"], "image/jpeg");
-    let jpeg_bytes = BASE64_STANDARD
-        .decode(content[1]["data"].as_str().unwrap())
-        .unwrap();
-    let decoded = image::load_from_memory(&jpeg_bytes).unwrap();
-    assert_eq!(decoded.width(), 1024);
+    let browsers_resp = recv_line(&mut mcp_out).await;
+    let browsers_txt = browsers_resp["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(browsers_txt.contains("[node=office, ext=edge-office]"), "txt={browsers_txt}");
+    assert!(browsers_txt.contains("[node=sandbox]"), "txt={browsers_txt}");
 
-    // Session 2 calls snapshot -> goes to b2 (Edge) with a DIFFERENT session id.
+    // Switch default target via extension nodeName ("edge-office")
     send_line(
-        &mut w2,
+        &mut mcp_in,
         &json!({
             "jsonrpc": "2.0",
-            "id": 10,
+            "id": 4,
+            "method": "tools/call",
+            "params": { "name": "browser", "arguments": { "action": "use_browser", "browser": "edge-office" } }
+        }),
+    )
+    .await;
+    let use_resp = recv_line(&mut mcp_out).await;
+    assert!(use_resp["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("[node=office]"));
+
+    // Regular call hits office / edge-office
+    send_line(
+        &mut mcp_in,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 5,
             "method": "tools/call",
             "params": { "name": "browser", "arguments": { "action": "snapshot" } }
         }),
     )
     .await;
-    let snap2 = recv_line(&mut r2).await;
-    let snap2_text = snap2["result"]["content"][0]["text"].as_str().unwrap();
-    assert!(snap2_text.contains("Edg/131"));
-    assert!(!snap2_text.contains(
-        text1.split_whitespace().next().unwrap_or("")
-    ));
+    let snap1 = recv_line(&mut mcp_out).await;
+    assert!(snap1["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("edge-office"));
 
-    // Verify PERMISSION_DENIED propagates with isError: true.
+    // One-shot node: "sandbox" routes that single call to sandbox node
     send_line(
-        &mut w2,
+        &mut mcp_in,
         &json!({
             "jsonrpc": "2.0",
-            "id": 11,
+            "id": 6,
             "method": "tools/call",
-            "params": { "name": "browser", "arguments": { "action": "evaluate", "script": "1+1" } }
+            "params": { "name": "browser", "arguments": { "action": "snapshot", "node": "sandbox" } }
         }),
     )
     .await;
-    let eval_resp = recv_line(&mut r2).await;
-    assert_eq!(eval_resp["result"]["isError"], true);
-    assert!(eval_resp["result"]["content"][0]["text"]
+    let snap2 = recv_line(&mut mcp_out).await;
+    assert!(snap2["result"]["content"][0]["text"]
         .as_str()
         .unwrap()
-        .contains("PERMISSION_DENIED"));
+        .contains("Chrome/132"));
 
-    shutdown.cancel();
-    let _ = tokio::time::timeout(Duration::from_secs(3), ws_task).await;
-    let _ = tokio::time::timeout(Duration::from_secs(3), pipe_task).await;
-}
+    // Explicit nodes action returns per-node status, ws:// endpoints, and extension names
+    send_line(
+        &mut mcp_in,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": { "name": "browser", "arguments": { "action": "nodes" } }
+        }),
+    )
+    .await;
+    let nodes_resp = recv_line(&mut mcp_out).await;
+    let nodes_txt = nodes_resp["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(nodes_txt.contains("[name=office]"), "txt={nodes_txt}");
+    assert!(nodes_txt.contains("[name=sandbox]"), "txt={nodes_txt}");
+    assert!(nodes_txt.contains("ws://"), "txt={nodes_txt}");
+    assert!(nodes_txt.contains("[ext=edge-office]"), "txt={nodes_txt}");
 
-async fn http_get_json(addr: std::net::SocketAddr, path: &str) -> Value {
-    use tokio::io::AsyncReadExt;
-    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
-    let req = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
-    stream.write_all(req.as_bytes()).await.unwrap();
-    let mut buf = Vec::new();
-    stream.read_to_end(&mut buf).await.unwrap();
-    let text = String::from_utf8_lossy(&buf);
-    let (_, body) = text.split_once("\r\n\r\n").unwrap();
-    serde_json::from_str(body.trim()).unwrap()
-}
+    // Explicit use_node switches default target to sandbox
+    send_line(
+        &mut mcp_in,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 8,
+            "method": "tools/call",
+            "params": { "name": "browser", "arguments": { "action": "use_node", "node": "sandbox" } }
+        }),
+    )
+    .await;
+    let use_node_resp = recv_line(&mut mcp_out).await;
+    assert!(use_node_resp["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("[node=sandbox]"));
 
-#[tokio::test]
-async fn concurrent_pipe_requests_disconnect_fast_fail_and_status() {
-    let relay = BrowserRelay::new();
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let pipe_name = format!(r"\\.\pipe\browser-mcp-test2-{}", Uuid::new_v4());
-    let first_pipe = bind_named_pipe(&pipe_name).unwrap();
+    // Closing MCP stdio sends session_closed to extensions
+    drop(mcp_in);
+    mcp_task.await.unwrap();
 
-    let shutdown = CancellationToken::new();
-    let ws_state = WsServerState {
-        relay: relay.clone(),
-        token: None,
-        allow_any_origin: false,
-    };
-
-    let ws_task = tokio::spawn(serve_ws(ws_state, listener, shutdown.clone()));
-    let pipe_task = tokio::spawn(serve_named_pipe_on_first_instance(
-        relay.clone(),
-        pipe_name.clone(),
-        first_pipe,
-        shutdown.clone(),
-    ));
-
-    // Before extension connects: /status reports connected=false, count=0.
-    let status0 = http_get_json(addr, "/status").await;
-    assert_eq!(status0["connected"], false);
-    assert_eq!(status0["count"], 0);
-
-    // Connect a mock extension that simulates a slow wait (350ms) and drops socket on "drop_me".
-    let ws_url = format!("ws://{addr}/ws/extension");
-    let mut req = ws_url.into_client_request().unwrap();
-    req.headers_mut()
-        .insert("Origin", "chrome-extension://ext-live".parse().unwrap());
-    let (mut ws, _) = connect_async(req).await.unwrap();
-    ws.send(Message::Text(
-        json!({ "type": "hello", "version": "0.1.0", "agent": "Chrome/132" })
-            .to_string()
-            .into(),
-    ))
-    .await
-    .unwrap();
-
-    let ext_task = tokio::spawn(async move {
-        while let Some(Ok(msg)) = ws.next().await {
-            let Message::Text(text) = msg else { continue };
-            let Ok(v) = serde_json::from_str::<Value>(&text) else {
-                continue;
-            };
-            let Some(id) = v.get("id").and_then(Value::as_str).map(str::to_string) else {
-                continue;
-            };
-            let tool = v.get("tool").and_then(Value::as_str).unwrap_or("");
-            let args = v.get("args").cloned().unwrap_or_else(|| json!({}));
-            if tool == "browser_wait" && args.get("text").and_then(Value::as_str) == Some("drop_me") {
-                let _ = ws.close(None).await;
+    let mut saw_closed = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Some(ev)) = tokio::time::timeout(Duration::from_millis(100), lrx1.recv()).await {
+            if ev.get("type").and_then(Value::as_str) == Some("session_closed")
+                && ev.get("session").and_then(Value::as_str) == Some("mcp-stdio")
+            {
+                saw_closed = true;
                 break;
             }
-            if tool == "browser_wait" {
-                tokio::time::sleep(Duration::from_millis(350)).await;
-            }
-            let _ = ws
-                .send(Message::Text(
-                    json!({
-                        "id": id,
-                        "result": { "content": [{ "type": "text", "text": "done" }] }
-                    })
-                    .to_string()
-                    .into(),
-                ))
-                .await;
         }
-    });
+    }
+    assert!(saw_closed, "expected session_closed notification on extension 1");
 
-    tokio::time::sleep(Duration::from_millis(60)).await;
-    let status1 = http_get_json(addr, "/status").await;
-    assert_eq!(status1["connected"], true);
-    assert_eq!(status1["count"], 1);
-
-    // Send a slow wait + immediate ping on the SAME Named Pipe connection.
-    let pipe = connect_named_pipe(&pipe_name, Duration::from_secs(2))
-        .await
-        .unwrap();
-    let (r, mut w) = tokio::io::split(pipe);
-    let mut r = BufReader::new(r);
-
-    send_line(
-        &mut w,
-        &json!({
-            "jsonrpc": "2.0",
-            "id": 100,
-            "method": "tools/call",
-            "params": { "name": "browser", "arguments": { "action": "wait", "text": "slow" } }
-        }),
-    )
-    .await;
-    send_line(
-        &mut w,
-        &json!({ "jsonrpc": "2.0", "id": 101, "method": "ping" }),
-    )
-    .await;
-
-    // ping (id 101) should arrive BEFORE slow wait (id 100).
-    let first = recv_line(&mut r).await;
-    let second = recv_line(&mut r).await;
-    assert_eq!(first["id"], 101);
-    assert_eq!(second["id"], 100);
-
-    // Trigger socket drop mid-call and verify fast failure (< 2s) + /status returns 0.
-    let started = std::time::Instant::now();
-    send_line(
-        &mut w,
-        &json!({
-            "jsonrpc": "2.0",
-            "id": 102,
-            "method": "tools/call",
-            "params": { "name": "browser", "arguments": { "action": "wait", "text": "drop_me" } }
-        }),
-    )
-    .await;
-    let drop_resp = recv_line(&mut r).await;
-    assert!(started.elapsed() < Duration::from_secs(2));
-    assert_eq!(drop_resp["result"]["isError"], true);
-    assert!(drop_resp["result"]["content"][0]["text"]
-        .as_str()
-        .unwrap()
-        .contains("disconnected"));
-
-    let _ = ext_task.await;
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    let status2 = http_get_json(addr, "/status").await;
-    assert_eq!(status2["connected"], false);
-    assert_eq!(status2["count"], 0);
-
+    ext1.abort();
+    ext2.abort();
     shutdown.cancel();
-    let _ = tokio::time::timeout(Duration::from_secs(3), ws_task).await;
-    let _ = tokio::time::timeout(Duration::from_secs(3), pipe_task).await;
+    ws1_task.await.unwrap();
+    ws2_task.await.unwrap();
+    p1_task.await.unwrap();
+    p2_task.await.unwrap();
+    hub_task.await.unwrap().unwrap();
 }
 
 #[tokio::test]
-async fn named_pipe_ws_gif_recording_produces_valid_animated_gif() {
-    let relay = BrowserRelay::new();
-    let pipe_name = format!(r"\\.\pipe\browser-rec-test-{}", Uuid::new_v4());
-    let first_pipe = bind_named_pipe(&pipe_name).unwrap();
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-
+async fn e2e_node_auto_reconnects_and_disconnect_fast_fails() {
     let shutdown = CancellationToken::new();
+    let pipe_name = format!(r"\\.\pipe\browser-mcp-reconn-{}", Uuid::new_v4());
+
+    // Start Node BEFORE Hub exists
+    let (listener, local_addr, _) = bind_ws_listener(Some("127.0.0.1:0"), None).await.unwrap();
+    let ws_url = format!("ws://{local_addr}/ws/extension");
+    let node_relay = NodeRelay::new("early-node".into(), local_addr.to_string(), local_addr.port());
     let ws_state = WsServerState {
-        relay: relay.clone(),
+        relay: node_relay.clone(),
         token: None,
         allow_any_origin: false,
     };
-    let ws_task = tokio::spawn(serve_ws(ws_state, listener, shutdown.clone()));
-    let pipe_task = tokio::spawn(serve_named_pipe_on_first_instance(
-        relay.clone(),
+    let ws_task = tokio::spawn({
+        let s = shutdown.clone();
+        async move { serve_ws(ws_state, listener, s).await.unwrap() }
+    });
+    let node_shutdown = CancellationToken::new();
+    let client_loop_task = tokio::spawn({
+        let r = node_relay.clone();
+        let p = pipe_name.clone();
+        let s = node_shutdown.clone();
+        async move { run_named_pipe_client_loop(r, p, s).await }
+    });
+
+    let (ltx, mut lrx) = mpsc::unbounded_channel();
+    let ext = spawn_mock_extension(
+        &ws_url,
+        "Mozilla/5.0 Chrome/131.0.0.0",
+        Some("early-ext"),
+        Some("chrome-extension://cccccccccccccccccccccccccccccccc"),
+        Some(ltx),
+        true, // stall evaluate calls so we can test disconnect fast-fail
+    )
+    .await;
+
+    let welcome = tokio::time::timeout(Duration::from_secs(2), lrx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(welcome["hubConnected"], false);
+
+    // Now start the Hub!
+    let first_pipe = bind_named_pipe(&pipe_name).unwrap();
+    let hub_relay = HubRelay::new();
+    let hub_task = tokio::spawn(serve_named_pipe_hub(
+        hub_relay.clone(),
+        pipe_name,
+        first_pipe,
+        shutdown.clone(),
+    ));
+
+    // Extension receives hub_status hubConnected=true once node connects
+    let mut hub_up = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Some(ev)) = tokio::time::timeout(Duration::from_millis(100), lrx.recv()).await {
+            if ev.get("type").and_then(Value::as_str) == Some("hub_status")
+                && ev.get("hubConnected").and_then(Value::as_bool) == Some(true)
+            {
+                hub_up = true;
+                break;
+            }
+        }
+    }
+    assert!(hub_up, "node did not reconnect automatically once hub appeared");
+    for _ in 0..20 {
+        if hub_relay.browser_count() == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(hub_relay.browser_count(), 1);
+
+    // Kill node pipe loop mid-flight -> pending hub call must fail fast (< 1.5s)
+    let started = std::time::Instant::now();
+    let ns = node_shutdown.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        ns.cancel();
+    });
+    let err = hub_relay
+        .call(
+            "s-fast",
+            "browser_evaluate",
+            json!({ "script": "1+1" }),
+            Duration::from_secs(30),
+        )
+        .await
+        .unwrap_err();
+    assert!(err.contains("disconnected"), "err={err}");
+    assert!(started.elapsed() < Duration::from_secs(2));
+
+    ext.abort();
+    client_loop_task.await.unwrap();
+    shutdown.cancel();
+    ws_task.await.unwrap();
+    hub_task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn e2e_gif_recording_across_hub_node_ws() {
+    let shutdown = CancellationToken::new();
+    let pipe_name = format!(r"\\.\pipe\browser-mcp-gif-{}", Uuid::new_v4());
+    let first_pipe = bind_named_pipe(&pipe_name).unwrap();
+    let hub_relay = HubRelay::new();
+
+    let hub_task = tokio::spawn(serve_named_pipe_hub(
+        hub_relay.clone(),
         pipe_name.clone(),
         first_pipe,
         shutdown.clone(),
     ));
 
-    let ws_url = format!("ws://{addr}/ws/extension");
-    let mut req = ws_url.into_client_request().unwrap();
-    req.headers_mut()
-        .insert("Origin", "chrome-extension://ext-rec".parse().unwrap());
-    let (mut ws, _) = connect_async(req).await.unwrap();
-    ws.send(Message::Text(
-        json!({ "type": "hello", "version": "0.1.0", "agent": "Edg/131.0" })
-            .to_string()
-            .into(),
-    ))
-    .await
-    .unwrap();
-
-    let shot_1 = test_png_base64(1200, 700);
-    let shot_2_bytes = {
-        let img = RgbImage::from_fn(1200, 700, |x, y| {
-            image::Rgb([200, (x % 256) as u8, (y % 256) as u8])
-        });
-        let mut bytes = Cursor::new(Vec::new());
-        image::DynamicImage::ImageRgb8(img)
-            .write_to(&mut bytes, ImageFormat::Png)
-            .unwrap();
-        BASE64_STANDARD.encode(bytes.into_inner())
-    };
-
-    let ext_task = tokio::spawn(async move {
-        let mut shot_seq = 0usize;
-        while let Some(Ok(msg)) = ws.next().await {
-            let Message::Text(text) = msg else { continue };
-            let Ok(v) = serde_json::from_str::<Value>(&text) else {
-                continue;
-            };
-            let Some(id) = v.get("id").and_then(Value::as_str).map(str::to_string) else {
-                continue;
-            };
-            let tool = v.get("tool").and_then(Value::as_str).unwrap_or("");
-            let result = match tool {
-                "browser_screenshot" => {
-                    shot_seq += 1;
-                    let data = if shot_seq % 2 == 1 { &shot_1 } else { &shot_2_bytes };
-                    json!({
-                        "content": [
-                            { "type": "image", "data": data, "mimeType": "image/png" },
-                            { "type": "text", "text": "t1: Demo" }
-                        ]
-                    })
-                }
-                _ => json!({
-                    "content": [{ "type": "text", "text": format!("ok:{tool}") }]
-                }),
-            };
-            let _ = ws
-                .send(Message::Text(
-                    json!({ "id": id, "result": result }).to_string().into(),
-                ))
-                .await;
-        }
+    let (stdin_w, stdin_r) = tokio::io::duplex(64 * 1024);
+    let (stdout_w, stdout_r) = tokio::io::duplex(64 * 1024);
+    let mcp_task = tokio::spawn({
+        let r = hub_relay.clone();
+        let s = shutdown.clone();
+        async move { serve_mcp_stdio_stream(stdin_r, stdout_w, r, "mcp-stdio", s).await.unwrap() }
     });
 
-    tokio::time::sleep(Duration::from_millis(60)).await;
-    let pipe = connect_named_pipe(&pipe_name, Duration::from_secs(2))
-        .await
-        .unwrap();
-    let (r, mut w) = tokio::io::split(pipe);
-    let mut r = BufReader::new(r);
+    let (_r, ws_url, ws_task, pipe_task) = start_node("studio", &pipe_name, shutdown.clone()).await;
+    let ext = spawn_mock_extension(
+        &ws_url,
+        "Mozilla/5.0 Chrome/132.0.0.0 Edg/132.0.0.0",
+        None,
+        Some("chrome-extension://dddddddddddddddddddddddddddddddd"),
+        None,
+        false,
+    )
+    .await;
 
-    let out_gif = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
-        .join(format!("rec-e2e-{}.gif", Uuid::new_v4()));
-    let out_gif_str = out_gif.to_string_lossy().to_string();
+    for _ in 0..40 {
+        if hub_relay.browser_count() == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(hub_relay.browser_count(), 1);
+
+    let out_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp/e2e-gif");
+    let _ = std::fs::remove_dir_all(&out_dir);
+    let gif_path = out_dir.join("multi-node-demo.gif");
+
+    let mut mcp_in = stdin_w;
+    let mut mcp_out = BufReader::new(stdout_r);
 
     send_line(
-        &mut w,
+        &mut mcp_in,
         &json!({
             "jsonrpc": "2.0",
             "id": 1,
@@ -551,277 +574,61 @@ async fn named_pipe_ws_gif_recording_produces_valid_animated_gif() {
                 "arguments": {
                     "action": "record",
                     "op": "start",
-                    "mode": "actions",
-                    "maxWidth": 480,
-                    "outputPath": out_gif_str
+                    "mode": "auto",
+                    "outputPath": gif_path.to_string_lossy()
                 }
             }
         }),
     )
     .await;
-    let start_resp = recv_line(&mut r).await;
-    assert_eq!(start_resp["result"]["isError"], false);
+    let start_res = recv_line(&mut mcp_out).await;
+    assert_eq!(start_res["result"]["isError"], false, "start={start_res}");
+
+    for (req_id, x, y) in [(2, 120, 140), (3, 300, 220)] {
+        send_line(
+            &mut mcp_in,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "method": "tools/call",
+                "params": { "name": "browser", "arguments": { "action": "click", "x": x, "y": y } }
+            }),
+        )
+        .await;
+        let clk_res = recv_line(&mut mcp_out).await;
+        assert_ne!(clk_res["result"]["isError"], true, "clk={clk_res}");
+    }
 
     send_line(
-        &mut w,
-        &json!({
-            "jsonrpc": "2.0",
-            "id": 2,
-            "method": "tools/call",
-            "params": {
-                "name": "browser",
-                "arguments": { "action": "click", "x": 300, "y": 200 }
-            }
-        }),
-    )
-    .await;
-    let click_resp = recv_line(&mut r).await;
-    assert!(!click_resp["result"]["isError"].as_bool().unwrap_or(false));
-
-    send_line(
-        &mut w,
-        &json!({
-            "jsonrpc": "2.0",
-            "id": 3,
-            "method": "tools/call",
-            "params": {
-                "name": "browser",
-                "arguments": { "action": "record", "op": "status" }
-            }
-        }),
-    )
-    .await;
-    let status_resp = recv_line(&mut r).await;
-    assert!(status_resp["result"]["content"][0]["text"]
-        .as_str()
-        .unwrap()
-        .contains("Recording ACTIVE"));
-
-    send_line(
-        &mut w,
+        &mut mcp_in,
         &json!({
             "jsonrpc": "2.0",
             "id": 4,
             "method": "tools/call",
-            "params": {
-                "name": "browser",
-                "arguments": { "action": "record", "op": "frame", "x": 150, "y": 100, "delayMs": 500 }
-            }
+            "params": { "name": "browser", "arguments": { "action": "record", "op": "stop" } }
         }),
     )
     .await;
-    let frame_resp = recv_line(&mut r).await;
-    assert_eq!(frame_resp["result"]["isError"], false);
+    let stop_res = recv_line(&mut mcp_out).await;
+    assert_eq!(stop_res["result"]["isError"], false);
+    let stop_txt = stop_res["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(stop_txt.contains("GIF recording saved"), "stop_txt={stop_txt}");
 
-    send_line(
-        &mut w,
-        &json!({
-            "jsonrpc": "2.0",
-            "id": 5,
-            "method": "tools/call",
-            "params": {
-                "name": "browser",
-                "arguments": { "action": "record", "op": "stop" }
-            }
-        }),
-    )
-    .await;
-    let stop_resp = recv_line(&mut r).await;
-    assert_eq!(stop_resp["result"]["isError"], false, "stop_resp={stop_resp}");
-    assert!(stop_resp["result"]["content"][0]["text"]
-        .as_str()
+    let bytes = std::fs::read(&gif_path).unwrap();
+    assert!(bytes.starts_with(b"GIF89a"));
+    let frames = GifDecoder::new(Cursor::new(bytes))
         .unwrap()
-        .contains("GIF recording saved"));
-
-    let raw_bytes = std::fs::read(&out_gif).unwrap();
-    assert!(raw_bytes.starts_with(b"GIF89a"));
-    let dec = GifDecoder::new(Cursor::new(raw_bytes)).unwrap();
-    let decoded_frames = dec.into_frames().collect_frames().unwrap();
-    assert!(decoded_frames.len() >= 2, "expected >= 2 GIF frames, got {}", decoded_frames.len());
-
-    let _ = std::fs::remove_file(&out_gif);
-    drop(w);
-    shutdown.cancel();
-    let _ = tokio::time::timeout(Duration::from_secs(3), ext_task).await;
-    let _ = tokio::time::timeout(Duration::from_secs(3), ws_task).await;
-    let _ = tokio::time::timeout(Duration::from_secs(3), pipe_task).await;
-}
-
-#[tokio::test]
-async fn named_pipe_ws_canvas_text_and_record_cancel_and_front() {
-    let relay = BrowserRelay::new();
-    let pipe_name = format!(r"\\.\pipe\browser-ct-rec-{}", Uuid::new_v4());
-    let first_pipe = bind_named_pipe(&pipe_name).unwrap();
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-
-    let shutdown = CancellationToken::new();
-    let ws_state = WsServerState {
-        relay: relay.clone(),
-        token: None,
-        allow_any_origin: false,
-    };
-    let ws_task = tokio::spawn(serve_ws(ws_state, listener, shutdown.clone()));
-    let pipe_task = tokio::spawn(serve_named_pipe_on_first_instance(
-        relay.clone(),
-        pipe_name.clone(),
-        first_pipe,
-        shutdown.clone(),
-    ));
-
-    let ws_url = format!("ws://{addr}/ws/extension");
-    let mut req = ws_url.into_client_request().unwrap();
-    req.headers_mut()
-        .insert("Origin", "chrome-extension://ext-ct".parse().unwrap());
-    let (mut ws, _) = connect_async(req).await.unwrap();
-    ws.send(Message::Text(
-        json!({ "type": "hello", "version": "0.1.0", "agent": "Edg/132.0" })
-            .to_string()
-            .into(),
-    ))
-    .await
-    .unwrap();
-
-    let shot_b64 = test_png_base64(800, 500);
-    let ext_task = tokio::spawn(async move {
-        while let Some(Ok(msg)) = ws.next().await {
-            let Message::Text(text) = msg else { continue };
-            let Ok(v) = serde_json::from_str::<Value>(&text) else {
-                continue;
-            };
-            let Some(id) = v.get("id").and_then(Value::as_str).map(str::to_string) else {
-                continue;
-            };
-            let tool = v.get("tool").and_then(Value::as_str).unwrap_or("");
-            let args = v.get("args").cloned().unwrap_or_else(|| json!({}));
-            let result = match tool {
-                "browser_canvas_text" => json!({
-                    "content": [{
-                        "type": "text",
-                        "text": format!(
-                            "mode={} repaint={} selectAll={}",
-                            args["mode"].as_str().unwrap_or(""),
-                            args["repaint"].as_bool().unwrap_or(false),
-                            args["selectAll"].as_bool().unwrap_or(false)
-                        )
-                    }]
-                }),
-                "browser_screenshot" => json!({
-                    "content": [
-                        { "type": "image", "data": shot_b64, "mimeType": "image/png" },
-                        { "type": "text", "text": format!("front={}", args["front"].as_bool().unwrap_or(false)) }
-                    ]
-                }),
-                _ => json!({ "content": [{ "type": "text", "text": "ok" }] }),
-            };
-            let _ = ws
-                .send(Message::Text(
-                    json!({ "id": id, "result": result }).to_string().into(),
-                ))
-                .await;
-        }
-    });
-
-    tokio::time::sleep(Duration::from_millis(60)).await;
-    let pipe = connect_named_pipe(&pipe_name, Duration::from_secs(2))
-        .await
+        .into_frames()
+        .collect_frames()
         .unwrap();
-    let (r, mut w) = tokio::io::split(pipe);
-    let mut r = BufReader::new(r);
+    assert!(frames.len() >= 2, "expected >=2 GIF frames, got {}", frames.len());
 
-    // 1. canvas_text forwards all options cleanly
-    send_line(
-        &mut w,
-        &json!({
-            "jsonrpc": "2.0",
-            "id": 10,
-            "method": "tools/call",
-            "params": {
-                "name": "browser",
-                "arguments": {
-                    "action": "canvas_text",
-                    "mode": "diagram",
-                    "repaint": true,
-                    "selectAll": false
-                }
-            }
-        }),
-    )
-    .await;
-    let ct_resp = recv_line(&mut r).await;
-    assert_eq!(
-        ct_resp["result"]["content"][0]["text"],
-        "mode=diagram repaint=true selectAll=false"
-    );
-
-    // 2. record start (interval + front=true) -> cancel -> status reports inactive
-    send_line(
-        &mut w,
-        &json!({
-            "jsonrpc": "2.0",
-            "id": 11,
-            "method": "tools/call",
-            "params": {
-                "name": "browser",
-                "arguments": {
-                    "action": "record",
-                    "op": "start",
-                    "mode": "interval",
-                    "fps": 10,
-                    "front": true
-                }
-            }
-        }),
-    )
-    .await;
-    let rec_start = recv_line(&mut r).await;
-    assert_eq!(rec_start["result"]["isError"], false);
-    assert!(rec_start["result"]["content"][0]["text"]
-        .as_str()
-        .unwrap()
-        .contains("mode=interval"));
-
-    send_line(
-        &mut w,
-        &json!({
-            "jsonrpc": "2.0",
-            "id": 12,
-            "method": "tools/call",
-            "params": {
-                "name": "browser",
-                "arguments": { "action": "record", "op": "cancel" }
-            }
-        }),
-    )
-    .await;
-    let rec_cancel = recv_line(&mut r).await;
-    assert!(rec_cancel["result"]["content"][0]["text"]
-        .as_str()
-        .unwrap()
-        .contains("cancelled"));
-
-    send_line(
-        &mut w,
-        &json!({
-            "jsonrpc": "2.0",
-            "id": 13,
-            "method": "tools/call",
-            "params": {
-                "name": "browser",
-                "arguments": { "action": "record", "op": "status" }
-            }
-        }),
-    )
-    .await;
-    let rec_status = recv_line(&mut r).await;
-    assert_eq!(
-        rec_status["result"]["content"][0]["text"],
-        "No active recording in this session."
-    );
-
-    drop(w);
+    let _ = std::fs::remove_dir_all(&out_dir);
+    drop(mcp_in);
+    ext.abort();
+    mcp_task.await.unwrap();
     shutdown.cancel();
-    let _ = tokio::time::timeout(Duration::from_secs(3), ext_task).await;
-    let _ = tokio::time::timeout(Duration::from_secs(3), ws_task).await;
-    let _ = tokio::time::timeout(Duration::from_secs(3), pipe_task).await;
+    ws_task.await.unwrap();
+    pipe_task.await.unwrap();
+    hub_task.await.unwrap().unwrap();
 }
