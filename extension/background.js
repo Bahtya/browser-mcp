@@ -4,15 +4,10 @@
 import {
   DEFAULT_GATEWAY,
   DEFAULT_NODE_NAME,
-  DEFAULT_PORT_SCAN_COUNT,
-  DEFAULT_PORT_START,
   DEFAULT_TOKEN,
+  normalizeGatewayUrl,
+  normalizeNodeName,
 } from "./config.js";
-import {
-  candidateStatusEndpoints,
-  chooseDiscoveredNode,
-  parseGatewaySetting,
-} from "./discovery.js";
 import {
   attach,
   detachAll,
@@ -97,20 +92,20 @@ let ws = null;
 let retry = 1000;
 let connecting = false;
 let timer = 0;
-let lastStatus = { connected: false, gateway: DEFAULT_GATEWAY, nodeName: "", hubConnected: false };
+let lastStatus = { connected: false, gateway: DEFAULT_GATEWAY, nodeId: "", nodeName: "", serverVersion: "" };
 
-async function gatewaySetting() {
+async function gatewayURL() {
   try {
     const { gateway } = await chrome.storage.local.get("gateway");
-    return gateway;
+    return normalizeGatewayUrl(gateway);
   } catch {}
-  return "";
+  return DEFAULT_GATEWAY;
 }
 
 async function configuredNodeName() {
   try {
     const { nodeName } = await chrome.storage.local.get("nodeName");
-    if (typeof nodeName === "string") return nodeName.trim();
+    return normalizeNodeName(nodeName);
   } catch {}
   return DEFAULT_NODE_NAME;
 }
@@ -121,51 +116,6 @@ async function gatewayToken() {
     if (token !== undefined) return token;
   } catch {}
   return DEFAULT_TOKEN || "";
-}
-
-async function probeNodeStatus(endpoint, token) {
-  const controller = new AbortController();
-  const tid = setTimeout(() => controller.abort(), 450);
-  try {
-    const headers = token ? { Authorization: `Bearer ${token}` } : undefined;
-    const res = await fetch(endpoint.statusUrl, {
-      method: "GET",
-      headers,
-      signal: controller.signal,
-    });
-    if (!res.ok) return null;
-    const data = await res.json();
-    if (!data || typeof data.nodeName !== "string") return null;
-    return {
-      port: endpoint.port,
-      gateway: endpoint.gateway,
-      nodeName: data.nodeName,
-      count: typeof data.count === "number" ? data.count : 0,
-      hubConnected: Boolean(data.hubConnected),
-    };
-  } catch {
-    return null;
-  } finally {
-    clearTimeout(tid);
-  }
-}
-
-async function resolveGateway(token, desiredNodeName) {
-  const parsed = parseGatewaySetting(await gatewaySetting());
-  if (parsed.mode === "manual") {
-    return { gateway: parsed.gateway, discoveredNodeName: "" };
-  }
-  const endpoints = candidateStatusEndpoints(DEFAULT_PORT_START, DEFAULT_PORT_SCAN_COUNT);
-  const probes = await Promise.all(endpoints.map((ep) => probeNodeStatus(ep, token)));
-  const picked = chooseDiscoveredNode(probes.filter(Boolean), desiredNodeName);
-  if (picked) {
-    return {
-      gateway: picked.gateway,
-      discoveredNodeName: picked.nodeName,
-      discoveredHubConnected: picked.hubConnected,
-    };
-  }
-  return { gateway: DEFAULT_GATEWAY, discoveredNodeName: "" };
 }
 
 async function updateBadge() {
@@ -197,11 +147,9 @@ function setStatus(s) {
 async function connect() {
   if (connecting || (ws && ws.readyState <= 1)) return;
   connecting = true;
-  let base = DEFAULT_GATEWAY;
+  const base = await gatewayURL();
   const token = await gatewayToken();
   const nodeName = await configuredNodeName();
-  const resolved = await resolveGateway(token, nodeName);
-  base = resolved.gateway;
   let s;
   try {
     const url =
@@ -214,8 +162,9 @@ async function connect() {
     setStatus({
       connected: false,
       gateway: base,
-      nodeName: nodeName || resolved.discoveredNodeName || "",
-      hubConnected: false,
+      nodeId: "",
+      nodeName,
+      serverVersion: "",
       error: String((e && e.message) || e),
     });
     return later();
@@ -230,8 +179,9 @@ async function connect() {
     setStatus({
       connected: true,
       gateway: base,
-      nodeName: nodeName || resolved.discoveredNodeName || "",
-      hubConnected: Boolean(resolved.discoveredHubConnected),
+      nodeId: "",
+      nodeName,
+      serverVersion: "",
     });
   };
   s.onmessage = (ev) => {
@@ -250,18 +200,9 @@ async function connect() {
         ...lastStatus,
         connected: true,
         gateway: base,
-        nodeName: m.effectiveNodeName || m.nodeName || lastStatus.nodeName || "",
-        serverNodeName: m.nodeName || "",
-        port: m.port,
-        wsAddr: m.wsAddr || "",
-        hubConnected: Boolean(m.hubConnected),
-      });
-      return;
-    }
-    if (m.type === "hub_status") {
-      setStatus({
-        ...lastStatus,
-        hubConnected: Boolean(m.hubConnected),
+        nodeId: m.nodeId || "",
+        nodeName: m.nodeName || nodeName || "",
+        serverVersion: m.serverVersion || "",
       });
       return;
     }
@@ -311,7 +252,7 @@ async function connect() {
   s.onclose = () => {
     connecting = false;
     if (ws === s) ws = null;
-    setStatus({ connected: false, gateway: base, nodeName: nodeName || "", hubConnected: false });
+    setStatus({ connected: false, gateway: base, nodeId: "", nodeName, serverVersion: "" });
     later();
   };
   s.onerror = () => {};

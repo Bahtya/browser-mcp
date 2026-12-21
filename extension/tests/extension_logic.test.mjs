@@ -83,10 +83,10 @@ import {
   removeSessionFromMaps,
 } from "../sessions.js";
 import {
-  candidateStatusEndpoints,
-  chooseDiscoveredNode,
-  parseGatewaySetting,
-} from "../discovery.js";
+  DEFAULT_GATEWAY,
+  normalizeGatewayUrl,
+  normalizeNodeName,
+} from "../config.js";
 
 test("permissions: master pause blocks everything", () => {
   const perms = cloneDefaultPermissions();
@@ -1520,43 +1520,14 @@ test("sessions: findReusableMcpTab deduplicates same-URL MCP copy tabs while res
   );
 });
 
-test("discovery: parseGatewaySetting, candidateStatusEndpoints, and chooseDiscoveredNode handle multi-node auto-discovery", () => {
-  assert.deepEqual(parseGatewaySetting(""), { mode: "auto", gateway: "" });
-  assert.deepEqual(parseGatewaySetting("AUTO"), { mode: "auto", gateway: "" });
-  assert.deepEqual(parseGatewaySetting("http://127.0.0.1:19226/"), {
-    mode: "manual",
-    gateway: "ws://127.0.0.1:19226",
-  });
+test("config: normalizeGatewayUrl and normalizeNodeName sanitize extension settings", () => {
+  assert.equal(normalizeGatewayUrl(""), DEFAULT_GATEWAY);
+  assert.equal(normalizeGatewayUrl("   "), DEFAULT_GATEWAY);
+  assert.equal(normalizeGatewayUrl("http://127.0.0.1:19230/"), "ws://127.0.0.1:19230");
+  assert.equal(normalizeGatewayUrl("https://my.host:8443///"), "wss://my.host:8443");
 
-  const endpoints = candidateStatusEndpoints(19225, 3);
-  assert.equal(endpoints.length, 3);
-  assert.equal(endpoints[0].statusUrl, "http://127.0.0.1:19225/status");
-  assert.equal(endpoints[2].gateway, "ws://127.0.0.1:19227");
-
-  const nodes = [
-    { port: 19225, gateway: "ws://127.0.0.1:19225", nodeName: "office", count: 1 },
-    { port: 19226, gateway: "ws://127.0.0.1:19226", nodeName: "sandbox", count: 0 },
-    { port: 19227, gateway: "ws://127.0.0.1:19227", nodeName: "staging", count: 0 },
-  ];
-
-  // Exact nodeName match wins even when on higher port
-  assert.equal(chooseDiscoveredNode(nodes, "staging")?.port, 19227);
-  assert.equal(chooseDiscoveredNode(nodes, "OFFICE")?.port, 19225);
-
-  // Without desiredNodeName, claim first unclaimed (count=0) node rather than stealing 19225
-  assert.equal(chooseDiscoveredNode(nodes, "")?.port, 19226);
-
-  // Fallback to lowest port when all nodes already have browsers
-  assert.equal(
-    chooseDiscoveredNode(
-      [
-        { port: 19226, gateway: "ws://127.0.0.1:19226", nodeName: "b", count: 1 },
-        { port: 19225, gateway: "ws://127.0.0.1:19225", nodeName: "a", count: 1 },
-      ],
-      ""
-    )?.port,
-    19225
-  );
-
-  assert.equal(chooseDiscoveredNode([], "office"), null);
+  assert.equal(normalizeNodeName("  office-edge  "), "office-edge");
+  assert.equal(normalizeNodeName("bad\n\tname"), "badname");
+  assert.equal(normalizeNodeName("a".repeat(80)).length, 64);
+  assert.equal(normalizeNodeName(null), "");
 });

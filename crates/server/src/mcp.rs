@@ -215,8 +215,8 @@ async fn execute_browser_tool(
             return match relay.choose_browser(session_id, &which) {
                 Ok(info) => tool_result(
                     format!(
-                        "Calls now go to {} [node={}] ({}). Use tabs to list its tabs.",
-                        info.target_id, info.node_name, info.browser_name
+                        "Calls now go to {} [name={}] ({}). Use tabs to list its tabs.",
+                        info.id, info.node_name, info.name
                     ),
                     false,
                 ),
@@ -276,9 +276,9 @@ async fn execute_browser_tool(
 
     if tool == "browser_tabs" && !is_error {
         let action = args.get("action").and_then(Value::as_str).unwrap_or("list");
-        if action == "list" && relay.browser_count() > 1 {
+        if action == "list" && relay.node_count() > 1 {
             let shown = match node_override.as_deref() {
-                Some(sel) => relay.match_target(sel).ok(),
+                Some(sel) => relay.match_node(sel).ok(),
                 None => relay.for_session(session_id),
             };
             if let Some(target) = shown {
@@ -288,11 +288,11 @@ async fn execute_browser_tool(
                         json!({
                             "type": "text",
                             "text": format!(
-                                "These are {} [node={}]'s tabs ({}); {} browsers are connected: use browsers to list them.",
-                                target.target_id,
+                                "These are {} [name={}]'s tabs ({}); {} browser nodes are connected: use nodes to list them.",
+                                target.id,
                                 target.node_name,
-                                target.browser_name,
-                                relay.browser_count()
+                                target.name,
+                                relay.node_count()
                             )
                         }),
                     );

@@ -906,30 +906,16 @@ mod tests {
     async fn recorder_handles_inactive_double_start_cancel_and_dedup() {
         let relay = BrowserRelay::new();
         let (tx, mut rx) = mpsc::unbounded_channel::<String>();
-        let _node = relay.add_node(
-            "unit".into(),
-            "127.0.0.1:19225".into(),
-            "0.2.0".into(),
-            vec![browser_mcp_protocol::NodeBrowserInfo {
-                browser_id: "b1".into(),
-                name: "Edge 131".into(),
-                version: "0.2.0".into(),
-                agent: "Edg/131".into(),
-                ext_node_name: None,
-                connected_at_ms: 1,
-            }],
-            tx,
-        );
+        let _conn = relay.add_conn("0.3.0".into(), "Edg/131".into(), Some("office".into()), tx);
 
         let png_same = solid_png_b64(40, 80, 120);
         let relay_bg = relay.clone();
         let mock_ext = tokio::spawn(async move {
             while let Some(raw) = rx.recv().await {
-                if let Ok(browser_mcp_protocol::HubToNodeMessage::ToolCall { id, .. }) =
-                    serde_json::from_str(&raw)
-                {
+                let v: Value = serde_json::from_str(&raw).unwrap();
+                if let Some(id) = v.get("id").and_then(Value::as_str) {
                     relay_bg.resolve_answer(
-                        &id,
+                        id,
                         json!({
                             "content": [
                                 { "type": "image", "data": png_same, "mimeType": "image/png" }
@@ -1028,29 +1014,15 @@ mod tests {
     async fn recorder_stops_on_permission_denied_and_session_cleanup() {
         let relay = BrowserRelay::new();
         let (tx, mut rx) = mpsc::unbounded_channel::<String>();
-        let _node = relay.add_node(
-            "unit".into(),
-            "127.0.0.1:19225".into(),
-            "0.2.0".into(),
-            vec![browser_mcp_protocol::NodeBrowserInfo {
-                browser_id: "b1".into(),
-                name: "Chrome 132".into(),
-                version: "0.2.0".into(),
-                agent: "Chrome/132".into(),
-                ext_node_name: None,
-                connected_at_ms: 1,
-            }],
-            tx,
-        );
+        let _conn = relay.add_conn("0.3.0".into(), "Chrome/132".into(), Some("lab".into()), tx);
 
         let png = solid_png_b64(10, 20, 30);
         let relay_bg = relay.clone();
         let mock_ext = tokio::spawn(async move {
             let mut n = 0usize;
             while let Some(raw) = rx.recv().await {
-                let Ok(browser_mcp_protocol::HubToNodeMessage::ToolCall { id, .. }) =
-                    serde_json::from_str(&raw)
-                else {
+                let v: Value = serde_json::from_str(&raw).unwrap();
+                let Some(id) = v.get("id").and_then(Value::as_str) else {
                     continue;
                 };
                 n += 1;
@@ -1064,7 +1036,7 @@ mod tests {
                         "content": [{ "type": "text", "text": "PERMISSION_DENIED: paused" }]
                     })
                 };
-                relay_bg.resolve_answer(&id, res);
+                relay_bg.resolve_answer(id, res);
             }
         });
 

@@ -98,20 +98,17 @@ dependencies = [
 
 [[package]]
 name = "browser-mcp-client"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
- "base64",
  "browser-mcp-protocol",
- "image",
  "serde",
  "serde_json",
  "tokio",
- "tokio-util",
 ]
 
 [[package]]
 name = "browser-mcp-protocol"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -119,7 +116,7 @@ dependencies = [
 
 [[package]]
 name = "browser-mcp-server"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "axum",
  "base64",

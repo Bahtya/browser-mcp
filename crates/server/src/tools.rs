@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 pub const BROWSER_INSTRUCTIONS: &str = "\
 The browser tool drives the user's real Chromium browser (Chrome or Edge with the Browser MCP extension connected): its real tabs and signed-in sessions.
 How to work:
-- Start with nodes or browsers (if running multiple environment nodes) and tab_new (with url) or snapshot. Pass node: \"<name>\" on any action or call use_node / use_browser to target a specific node/extension. Each MCP session runs in its own background tab group (\"MCP\", \"MCP 2\", ...) so the user's browsing stays undisturbed. Naming a user tab opens a copy in your own group unless the user's permission policy forbids accessing user tabs.
+- Start with nodes or browsers (if multiple browser extension nodes are connected) and tab_new (with url) or snapshot. Pass node: \"<name>\" on any action or call use_node / use_browser to target a specific extension node (by nodeName or id like n1). Each MCP session runs in its own background tab group (\"MCP\", \"MCP 2\", ...) so the user's browsing stays undisturbed. Naming a user tab opens a copy in your own group unless the user's permission policy forbids accessing user tabs.
 - snapshot returns an accessibility tree with element refs (e12). Pass refs to click, type, paste, hover, select, scroll, drag, upload, or evaluate. Actions settle and return an updated snapshot automatically.
 - For long text, Markdown/HTML documents, tables, or direct image pasting in rich editors (WPS Word, Google Docs, Notion, Feishu, etc.), prefer paste (format=\"auto\" converts Markdown headings/bold/lists/tables cleanly; imagePath requires upload approval) instead of character-by-character type.
 - snapshot automatically detects <canvas>, [role=\"application\"], and SVG diagram containers (e.g. draw.io / Mermaid), listing shapes with refs/bounds plus non-visual edge topology (A -> B) and layout audit (overlaps, clipped, dangling, isolated). Unnamed toolbar icon buttons include [hint=\"...\"] tooltips; pass bounds: true for bounding boxes or editorState: true for active editor focus/selection/formatting state.
@@ -253,8 +253,8 @@ pub fn browser_one_tool() -> Value {
     props.insert("format".into(), json!({ "type": "string", "enum": ["auto", "plain", "markdown", "html", "image"], "description": "paste: input format (default auto; converts Markdown headings/bold/lists/GFM tables to rich HTML)." }));
     props.insert("imagePath".into(), s("paste: local raster image path (.png, .jpg, .jpeg, .webp, .gif; <=10MB) to paste directly as a clipboard image into rich editors (requires upload permission)."));
     props.insert("front".into(), b("tab_new / tab_select / screenshot / record(op=start): bring tab to front (default false, keeps user's tab undisturbed)."));
-    props.insert("browser".into(), s("use_browser: node name (e.g. office), extension node name, node id (n1), target id (n1:b1), or browser name (Edge, Chrome)."));
-    props.insert("node".into(), s("use_node: target node/extension to activate; or pass on any action as a one-shot target override (node name, extension node name, node id n1, or target id n1:b1)."));
+    props.insert("browser".into(), s("use_browser: extension nodeName (e.g. office), node id (n1), or browser name (Edge, Chrome)."));
+    props.insert("node".into(), s("use_node: target extension node to activate; or pass on any action as a one-shot target override (nodeName, node id n1, or browser name)."));
     props.insert("interactive".into(), b("snapshot: include only actionable elements and headings."));
     props.insert("bounds".into(), b("snapshot: also attach viewport bounding boxes @(x,y,wxh) center=(cx,cy) to regular interactive refs."));
     props.insert("canvasText".into(), b("snapshot: trigger canvas repaint if needed and include non-visual canvas text lines inside Canvas / Diagram Containers."));

@@ -3,7 +3,7 @@ name = "browser-mcp-server"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Browser MCP node server: auto-port WebSocket gateway for Chromium extension + Named Pipe client to browser-mcp-client hub"
+description = "Browser MCP server: Windows Named Pipe MCP server for concurrent clients + WebSocket gateway for N named Chromium extension nodes"
 
 [[bin]]
 name = "browser-mcp-server"
@@ -11,16 +11,16 @@ path = "src/main.rs"
 
 [dependencies]
 axum = { workspace = true }
+base64 = { workspace = true }
 browser-mcp-protocol = { path = "../protocol" }
 futures-util = { workspace = true }
+image = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
 
 [dev-dependencies]
-base64 = { workspace = true }
 browser-mcp-client = { path = "../client" }
-image = { workspace = true }
 tokio-tungstenite = { workspace = true }
 uuid = { workspace = true }
